@@ -48,6 +48,7 @@ constexpr uint32_t kMaxCbBytes = 65536u;
 constexpr uint32_t kLightingPsCrc = 0xCA3D8596u;
 constexpr uint32_t kWaterSsrPsCrc = 0x17F931DEu;
 constexpr uint32_t kBillboardPsCrc = 0x82E510D8u;
+constexpr uint32_t kGlassPsCrc = 0xDAA57EA7u;
 constexpr uint32_t kProbeRes = 512u;
 constexpr uint32_t kProbeMips = 10u;
 constexpr float kProbeRange = 1024.0f;
@@ -249,6 +250,7 @@ struct CliOptions {
   fs::path frame_dir;
   fs::path out_dir;
   fs::path wrv_shaders_dir;
+  bool wrv_forward_glass = false;
   bool keep_billboard = false;
   bool list_passes = false;
   bool has_dump_draw = false;
@@ -272,6 +274,7 @@ struct ShaderEntry {
   uint32_t id = 0u;
   uint32_t crc32 = 0u;
   ShaderStage stage = ShaderStage::VS;
+  bool has_forward_u7 = false;
   std::vector<uint8_t> dxbc;
   ComPtr<ID3D11VertexShader> vs;
   ComPtr<ID3D11PixelShader> ps;
@@ -387,6 +390,7 @@ void PrintUsage() {
       << "  --frame <dir>        Input WRV frame capture directory\n"
       << "  --out <dir>          Output directory for replayed PNGs\n"
       << "  --wrv-shaders <dir>  Run WRV probe capture, colour, mips, and water trace from <dir>\n"
+      << "  --wrv-forward-glass  Replay WRV forward glass trace/filter (auto-enabled with --wrv-shaders)\n"
       << "  --keep-billboard     Include distant billboard PS (0x82E510D8) during WRV probe capture\n"
       << "  --list-passes        Print RenderDoc-style pass summary table\n"
       << "  --dump-draw <index>  Save bound RTV0 of draw <index> to draw_<index>_rtv0.png\n"
@@ -402,6 +406,8 @@ bool ParseCli(int argc, char** argv, CliOptions* out) {
       return true;
     } else if (arg == "--list-passes") {
       out->list_passes = true;
+    } else if (arg == "--wrv-forward-glass") {
+      out->wrv_forward_glass = true;
     } else if (arg == "--keep-billboard") {
       out->keep_billboard = true;
     } else if (arg == "--frame" && i + 1 < argc) {
@@ -576,6 +582,27 @@ float HalfToFloat(uint16_t h) {
   float result = 0.0f;
   std::memcpy(&result, &f_bits, sizeof(result));
   return result;
+}
+
+uint16_t FloatToHalf(float f) {
+  uint32_t f_bits = 0u;
+  std::memcpy(&f_bits, &f, sizeof(f_bits));
+  const uint32_t sign = (f_bits >> 16u) & 0x8000u;
+  const int32_t exp = static_cast<int32_t>((f_bits >> 23u) & 0xFFu) - 127 + 15;
+  uint32_t mant = f_bits & 0x007FFFFFu;
+  if (exp <= 0) {
+    if (exp < -10) return static_cast<uint16_t>(sign);
+    mant = (mant | 0x00800000u) >> (1 - exp);
+    return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13u));
+  }
+  if (exp >= 31) {
+    return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+  }
+  const uint32_t rounded = (mant + 0x00001000u) >> 13u;
+  if (rounded >= 1024u) {
+    return static_cast<uint16_t>(sign | ((static_cast<uint32_t>(exp + 1)) << 10u));
+  }
+  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | rounded);
 }
 
 float DecodeFloat11(uint32_t bits) {
@@ -864,6 +891,26 @@ class FrameReplayer {
     }
     context_.As(&context1_);
     cb_upload_scratch_.assign(kMaxCbBytes, 0u);
+    {
+      D3D11_TEXTURE3D_DESC td = {};
+      td.Width = 1u;
+      td.Height = 1u;
+      td.Depth = 1u;
+      td.MipLevels = 1u;
+      td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      td.Usage = D3D11_USAGE_IMMUTABLE;
+      td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      const uint16_t one_rgba[4] = {0x3C00u, 0x3C00u, 0x3C00u, 0x3C00u};
+      D3D11_SUBRESOURCE_DATA init = {one_rgba, sizeof(one_rgba), sizeof(one_rgba)};
+      if (SUCCEEDED(device_->CreateTexture3D(&td, &init, &default_t20_3d_tex_))) {
+        device_->CreateShaderResourceView(default_t20_3d_tex_.Get(), nullptr, &default_t20_3d_srv_);
+      }
+      const uint16_t fog_rgba[4] = {0x0000u, 0x0000u, 0x0000u, 0x3C00u};
+      D3D11_SUBRESOURCE_DATA init_fog = {fog_rgba, sizeof(fog_rgba), sizeof(fog_rgba)};
+      if (SUCCEEDED(device_->CreateTexture3D(&td, &init_fog, &default_t26_3d_tex_))) {
+        device_->CreateShaderResourceView(default_t26_3d_tex_.Get(), nullptr, &default_t26_3d_srv_);
+      }
+    }
     return true;
   }
 
@@ -894,10 +941,13 @@ class FrameReplayer {
   bool Execute(const CliOptions& opts) {
     fs::create_directories(opts.out_dir);
     if (!opts.wrv_shaders_dir.empty()) {
+      wrv_forward_glass_enabled_ = true;
       if (!InitWrv(opts.wrv_shaders_dir)) {
         return false;
       }
       PreScanWrvCommands();
+    } else if (opts.wrv_forward_glass) {
+      wrv_forward_glass_enabled_ = true;
     }
 
     size_t offset = 0u;
@@ -979,6 +1029,10 @@ class FrameReplayer {
     if (wrv_enabled_) {
       std::cout << std::format("WRV probe: captured {} draws (skipped {} billboard draws).\n",
                                wrv_probe_draws_, wrv_skipped_billboards_);
+      if (wrv_forward_glass_enabled_) {
+        std::cout << std::format("WRV forward glass: recorded {} draws (flushed={}).\n",
+                                 wrv_glass_draws_.size(), wrv_glass_done_ ? "yes" : "no");
+      }
     }
 
     if (opts.list_passes) {
@@ -1063,6 +1117,12 @@ class FrameReplayer {
         ++failed;
         continue;
       }
+      if (stage == ShaderStage::PS) {
+        if (entry.crc32 == kGlassPsCrc ||
+            (DxbcContains(entry.dxbc, "texEnvMap_g") && DisasmContains(entry.dxbc, "u7"))) {
+          entry.has_forward_u7 = true;
+        }
+      }
       shaders_[id] = std::move(entry);
       ++loaded;
     }
@@ -1075,6 +1135,8 @@ class FrameReplayer {
                           : (sh.crc32 == kWaterSsrPsCrc) ? "ssr2_water"
                           : "billboard_ps";
         std::cout << std::format("  PS id={} crc32=0x{:08X} ({})\n", id, sh.crc32, tag);
+      } else if (sh.stage == ShaderStage::PS && sh.has_forward_u7) {
+        std::cout << std::format("  PS id={} crc32=0x{:08X} (forward_u7)\n", id, sh.crc32);
       }
     }
     return true;
@@ -1799,9 +1861,190 @@ class FrameReplayer {
 
   void ExecDraw(const CmdDraw& cmd, const CliOptions& opts) {
     const uint32_t ps_crc = GetShaderCrc(cmd.ps_id);
+
+    // Quick inspection for glass_angle wrv_frame vs live game:
+    if (cmd.draw_index <= 442u) {
+      bool is_u7_or_118 = (cmd.ps_id == 118);
+      if (auto sit = shaders_.find(static_cast<uint32_t>(cmd.ps_id)); sit != shaders_.end() && sit->second.has_forward_u7) {
+        is_u7_or_118 = true;
+      }
+      if (is_u7_or_118) {
+        int32_t rtv0_res = kInvalidId;
+        uint32_t rtv0_w = 0u, rtv0_h = 0u, rtv0_fmt = 0u;
+        if (cmd.rtv_count > 0u && cmd.rtvs[0] != kInvalidId) {
+          if (auto vit = views_.find(static_cast<uint32_t>(cmd.rtvs[0])); vit != views_.end()) {
+            rtv0_res = vit->second.record.resource_id;
+            if (auto rit = resources_.find(static_cast<uint32_t>(rtv0_res)); rit != resources_.end()) {
+              rtv0_w = rit->second.meta.width;
+              rtv0_h = rit->second.meta.height;
+              rtv0_fmt = rit->second.meta.dxgi_format;
+            }
+          }
+        }
+        int32_t dsv_res = kInvalidId;
+        if (cmd.dsv_id != kInvalidId) {
+          if (auto vit = views_.find(static_cast<uint32_t>(cmd.dsv_id)); vit != views_.end()) {
+            dsv_res = vit->second.record.resource_id;
+          }
+        }
+        int blend_en = -1, src_b = -1, dst_b = -1, rt1_mask = -1, depth_w = -1;
+        if (auto bs_it = blend_states_.find(static_cast<uint32_t>(cmd.blend_state_id)); bs_it != blend_states_.end()) {
+          D3D11_BLEND_DESC bd = {};
+          bs_it->second->GetDesc(&bd);
+          blend_en = bd.RenderTarget[0].BlendEnable ? 1 : 0;
+          src_b = static_cast<int>(bd.RenderTarget[0].SrcBlend);
+          dst_b = static_cast<int>(bd.RenderTarget[0].DestBlend);
+          rt1_mask = static_cast<int>(bd.IndependentBlendEnable ? bd.RenderTarget[1].RenderTargetWriteMask : bd.RenderTarget[0].RenderTargetWriteMask);
+        }
+        if (auto ds_it = ds_states_.find(static_cast<uint32_t>(cmd.ds_state_id)); ds_it != ds_states_.end()) {
+          D3D11_DEPTH_STENCIL_DESC dd = {};
+          ds_it->second->GetDesc(&dd);
+          depth_w = static_cast<int>(dd.DepthWriteMask);
+        }
+        std::cout << std::format(
+            "[INSPECT1] draw={} ps_id={} ps_hash=0x{:08X} rtv0=(res={} {}x{} fmt={}[{}]) dsv=(res={}) "
+            "blend_en={} src_blend={} dst_blend={} depth_write={} rt1_mask=0x{:X} index_count={}\n",
+            cmd.draw_index, cmd.ps_id, ps_crc, rtv0_res, rtv0_w, rtv0_h, rtv0_fmt, DxgiFormatName(rtv0_fmt),
+            dsv_res, blend_en, src_b, dst_b, depth_w, rt1_mask, cmd.count);
+      }
+
+      if (cmd.draw_index == 348u || cmd.draw_index == 351u) {
+        auto print_res = [&](const char* label, int32_t res_id, uint32_t dyn_size, uint64_t dyn_off) {
+          if (res_id == kInvalidId && dyn_size == 0u) return;
+          if (auto rit = resources_.find(static_cast<uint32_t>(res_id)); rit != resources_.end()) {
+            const auto& m = rit->second.meta;
+            std::cout << std::format(
+                "  [INSPECT2] draw={} {} res={} kind={} Usage={} ByteWidth={} ({}x{}x{}) BindFlags=0x{:X} MiscFlags=0x{:X} CpuAccess=0x{:X} fmt={} dyn_size={} dyn_off={}\n",
+                cmd.draw_index, label, res_id, m.kind, m.usage,
+                (m.kind == static_cast<uint32_t>(ResourceKind::Buffer)) ? m.width : m.data_bytes,
+                m.width, m.height, m.depth_or_array, m.bind_flags, m.misc_flags, m.cpu_access_flags,
+                DxgiFormatName(m.dxgi_format), dyn_size, dyn_off);
+          } else {
+            std::cout << std::format(
+                "  [INSPECT2] draw={} {} res={} (not in resources_) dyn_size={} dyn_off={}\n",
+                cmd.draw_index, label, res_id, dyn_size, dyn_off);
+          }
+        };
+        std::cout << std::format("[INSPECT2] === DRAW {} (ps_id={} ps_hash=0x{:08X} kind={} count={} first={} voff={}) ===\n",
+                                 cmd.draw_index, cmd.ps_id, ps_crc, cmd.draw_kind, cmd.count, cmd.first, cmd.vertex_offset);
+        for (uint32_t i = 0u; i < kMaxVbs; ++i) {
+          const auto& vb = cmd.vbs[i];
+          if (vb.resource_id != kInvalidId || vb.dyn_size > 0u) {
+            const std::string lbl = std::format("VB[{}](stride={},off={})", i, vb.stride, vb.offset);
+            print_res(lbl.c_str(), vb.resource_id, vb.dyn_size, vb.dyn_offset);
+          }
+        }
+        print_res(std::format("IB(fmt={},off={})", cmd.ib_format, cmd.ib_offset).c_str(),
+                  cmd.ib_resource_id, cmd.ib_dyn_size, cmd.ib_dyn_offset);
+        for (uint32_t i = 0u; i < kMaxCbs; ++i) {
+          if (cmd.vs_cbs[i].valid) {
+            std::cout << std::format("  [INSPECT2] draw={} VS_CB[{}] valid=1 ByteWidth={} first_const={} num_const={} (>65536={})\n",
+                                     cmd.draw_index, i, cmd.vs_cbs[i].data_size, cmd.vs_cbs[i].first_constant,
+                                     cmd.vs_cbs[i].num_constants, cmd.vs_cbs[i].data_size > 65536u ? 1 : 0);
+          }
+        }
+        for (uint32_t i = 0u; i < kMaxCbs; ++i) {
+          if (cmd.ps_cbs[i].valid) {
+            std::cout << std::format("  [INSPECT2] draw={} PS_CB[{}] valid=1 ByteWidth={} first_const={} num_const={} (>65536={})\n",
+                                     cmd.draw_index, i, cmd.ps_cbs[i].data_size, cmd.ps_cbs[i].first_constant,
+                                     cmd.ps_cbs[i].num_constants, cmd.ps_cbs[i].data_size > 65536u ? 1 : 0);
+          }
+        }
+        for (uint32_t i = 0u; i < kMaxSrvs; ++i) {
+          if (cmd.vs_srvs[i] != kInvalidId) {
+            if (auto vit = views_.find(static_cast<uint32_t>(cmd.vs_srvs[i])); vit != views_.end()) {
+              print_res(std::format("VS_SRV[{}](srv={})", i, cmd.vs_srvs[i]).c_str(), vit->second.record.resource_id, 0u, 0u);
+            }
+          }
+        }
+        for (uint32_t i = 0u; i < kMaxSrvs; ++i) {
+          if (cmd.ps_srvs[i] != kInvalidId) {
+            if (auto vit = views_.find(static_cast<uint32_t>(cmd.ps_srvs[i])); vit != views_.end()) {
+              print_res(std::format("PS_SRV[{}](srv={})", i, cmd.ps_srvs[i]).c_str(), vit->second.record.resource_id, 0u, 0u);
+            }
+          }
+        }
+      }
+
+      if (cmd.draw_index >= 348u && cmd.draw_index <= 375u) {
+        int32_t rtv0_res = kInvalidId;
+        uint32_t rtv0_w = 0u, rtv0_h = 0u;
+        if (cmd.rtv_count > 0u && cmd.rtvs[0] != kInvalidId) {
+          if (auto vit = views_.find(static_cast<uint32_t>(cmd.rtvs[0])); vit != views_.end()) {
+            rtv0_res = vit->second.record.resource_id;
+            if (auto rit = resources_.find(static_cast<uint32_t>(rtv0_res)); rit != resources_.end()) {
+              rtv0_w = rit->second.meta.width;
+              rtv0_h = rit->second.meta.height;
+            }
+          }
+        }
+        for (uint32_t i = 0u; i < kMaxSrvs; ++i) {
+          if (cmd.ps_srvs[i] != kInvalidId) {
+            if (auto vit = views_.find(static_cast<uint32_t>(cmd.ps_srvs[i])); vit != views_.end()) {
+              if (vit->second.record.resource_id == 225) {
+                std::cout << std::format(
+                    "[INSPECT3] draw={} ps_id={} ps_hash=0x{:08X} slot=t{} (srv={}) rtv0=(res={} {}x{})\n",
+                    cmd.draw_index, cmd.ps_id, ps_crc, i, cmd.ps_srvs[i], rtv0_res, rtv0_w, rtv0_h);
+              }
+            }
+          }
+        }
+      }
+    }
     if (wrv_enabled_ && wrv_has_lighting_ && cmd.draw_index == wrv_water_draw_index_ && !wrv_water_done_) {
       RunWaterTrace(cmd, opts.out_dir);
       wrv_water_done_ = true;
+    }
+    if (wrv_enabled_ && wrv_forward_glass_enabled_ && !wrv_glass_done_ && !wrv_glass_draws_.empty()) {
+      const int32_t g_dsv_id = wrv_glass_draws_[0].dsv_id;
+      const int32_t g_rtv_id = wrv_glass_draws_[0].rtvs[0];
+      int32_t g_dsv_res = kInvalidId;
+      if (auto dit = views_.find(static_cast<uint32_t>(g_dsv_id)); dit != views_.end()) {
+        g_dsv_res = dit->second.record.resource_id;
+      }
+      int32_t c_dsv_res = kInvalidId;
+      if (cmd.dsv_id != kInvalidId) {
+        if (auto dit = views_.find(static_cast<uint32_t>(cmd.dsv_id)); dit != views_.end()) {
+          c_dsv_res = dit->second.record.resource_id;
+        }
+      }
+      int32_t c_rtv_res = kInvalidId;
+      if (cmd.rtv_count > 0u && cmd.rtvs[0] != kInvalidId) {
+        if (auto rit = views_.find(static_cast<uint32_t>(cmd.rtvs[0])); rit != views_.end()) {
+          c_rtv_res = rit->second.record.resource_id;
+        }
+      }
+      bool depth_write = false;
+      bool blend_en = false;
+      if (auto ds_it = ds_states_.find(static_cast<uint32_t>(cmd.ds_state_id)); ds_it != ds_states_.end()) {
+        D3D11_DEPTH_STENCIL_DESC dd = {};
+        ds_it->second->GetDesc(&dd);
+        depth_write = dd.DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ZERO;
+      }
+      if (auto bs_it = blend_states_.find(static_cast<uint32_t>(cmd.blend_state_id)); bs_it != blend_states_.end()) {
+        D3D11_BLEND_DESC bd = {};
+        bs_it->second->GetDesc(&bd);
+        blend_en = bd.RenderTarget[0].BlendEnable != FALSE;
+      }
+      if (cmd.draw_index > wrv_glass_draws_.back().draw_index &&
+          (c_dsv_res == g_dsv_res || c_rtv_res == wrv_glass_rtv0_res_id_ ||
+           cmd.dsv_id == g_dsv_id || (cmd.rtv_count > 0u && cmd.rtvs[0] == g_rtv_id))) {
+        std::cout << std::format(
+            "INTERVENING draw {} ps_id={} ps_crc=0x{:08X} rtv0={} (res={}) dsv={} (res={}) depth_write={} blend={}\n",
+            cmd.draw_index, cmd.ps_id, ps_crc,
+            cmd.rtv_count > 0u ? cmd.rtvs[0] : kInvalidId, c_rtv_res,
+            cmd.dsv_id, c_dsv_res, depth_write ? 1 : 0, blend_en ? 1 : 0);
+      }
+    }
+    if (wrv_enabled_ && wrv_forward_glass_enabled_ && !wrv_glass_done_ && !wrv_glass_draws_.empty() &&
+        cmd.ps_srvs[0] != kInvalidId) {
+      auto vit = views_.find(static_cast<uint32_t>(cmd.ps_srvs[0]));
+      if (vit != views_.end() && vit->second.record.resource_id == wrv_glass_rtv0_res_id_) {
+        std::cout << std::format("Flushing {} pending forward glass draws before draw {} (PS t0 reads res={}).\n",
+                                 wrv_glass_draws_.size(), cmd.draw_index, wrv_glass_rtv0_res_id_);
+        RunForwardGlassTrace(opts.out_dir);
+        wrv_glass_done_ = true;
+      }
     }
 
     // Clear hazards before binding OM targets and SRVs.
@@ -1911,6 +2154,14 @@ class FrameReplayer {
     }
     context_->VSSetShaderResources(0u, kMaxSrvs, vs_srvs.data());
     context_->PSSetShaderResources(0u, kMaxSrvs, ps_srvs.data());
+    if constexpr (kMaxSrvs <= 20u) {
+      ID3D11ShaderResourceView* t20_srv = default_t20_3d_srv_.Get();
+      context_->PSSetShaderResources(20u, 1u, &t20_srv);
+    }
+    if constexpr (kMaxSrvs <= 26u) {
+      ID3D11ShaderResourceView* t26_srv = default_t26_3d_srv_.Get();
+      context_->PSSetShaderResources(26u, 1u, &t26_srv);
+    }
     context_->VSSetSamplers(0u, kMaxSamplers, vs_samps.data());
     context_->PSSetSamplers(0u, kMaxSamplers, ps_samps.data());
 
@@ -1950,6 +2201,19 @@ class FrameReplayer {
       wrv_colour_done_ = true;
     } else if (opts.has_dump_draw && cmd.draw_index == opts.dump_draw && cmd.rtv_count > 0u) {
       DumpRtvToPng(cmd.rtvs[0], opts.out_dir / std::format("draw_{}_rtv0.png", cmd.draw_index));
+    }
+
+    if (wrv_enabled_ && wrv_forward_glass_enabled_ && !wrv_glass_done_ && wrv_has_lighting_ &&
+        cmd.draw_index > wrv_lighting_draw_index_ && IsForwardGlassDraw(cmd)) {
+      auto vit = views_.find(static_cast<uint32_t>(cmd.rtvs[0]));
+      if (vit != views_.end()) {
+        if (wrv_glass_draws_.empty()) {
+          wrv_glass_rtv0_res_id_ = vit->second.record.resource_id;
+        }
+        if (vit->second.record.resource_id == wrv_glass_rtv0_res_id_) {
+          wrv_glass_draws_.push_back(cmd);
+        }
+      }
     }
   }
 
@@ -2139,6 +2403,21 @@ class FrameReplayer {
     return ok;
   }
 
+  static bool DxbcContains(const std::vector<uint8_t>& dxbc, std::string_view needle) {
+    if (dxbc.size() < needle.size() || needle.empty()) return false;
+    const auto it = std::search(dxbc.begin(), dxbc.end(), needle.begin(), needle.end());
+    return it != dxbc.end();
+  }
+
+  static bool DisasmContains(const std::vector<uint8_t>& dxbc, std::string_view needle) {
+    if (dxbc.empty() || needle.empty()) return false;
+    ComPtr<ID3DBlob> disasm;
+    if (FAILED(D3DDisassemble(dxbc.data(), dxbc.size(), 0u, nullptr, &disasm)) || !disasm) return false;
+    const std::string_view text(static_cast<const char*>(disasm->GetBufferPointer()),
+                                disasm->GetBufferSize());
+    return text.find(needle) != std::string_view::npos;
+  }
+
   uint32_t GetShaderCrc(int32_t shader_id) const {
     if (shader_id == kInvalidId) return 0u;
     auto it = shaders_.find(static_cast<uint32_t>(shader_id));
@@ -2326,6 +2605,29 @@ class FrameReplayer {
     ps.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
     if (FAILED(device_->CreateSamplerState(&ps, &wrv_point_samp_))) return false;
 
+    if (wrv_forward_glass_enabled_) {
+      ComPtr<ID3DBlob> glass_trace_blob, glass_filter_blob;
+      if (!CompileHlslFile(shader_dir / "wrv_forward_trace.cs_5_0.hlsl", "main", "cs_5_0", &glass_trace_blob) ||
+          !CompileHlslFile(shader_dir / "wrv_forward_filter.cs_5_0.hlsl", "main", "cs_5_0", &glass_filter_blob)) {
+        return false;
+      }
+      if (FAILED(device_->CreateComputeShader(glass_trace_blob->GetBufferPointer(),
+                                              glass_trace_blob->GetBufferSize(), nullptr, &wrv_glass_trace_cs_)) ||
+          FAILED(device_->CreateComputeShader(glass_filter_blob->GetBufferPointer(),
+                                              glass_filter_blob->GetBufferSize(), nullptr, &wrv_glass_filter_cs_))) {
+        std::cerr << "Failed to create WRV forward glass compute shaders.\n";
+        return false;
+      }
+      D3D11_DEPTH_STENCIL_DESC gds = {};
+      gds.DepthEnable = TRUE;
+      gds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+      gds.DepthFunc = D3D11_COMPARISON_GREATER_EQUAL;
+      if (FAILED(device_->CreateDepthStencilState(&gds, &wrv_glass_ds_ge_))) return false;
+      gds.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+      if (FAILED(device_->CreateDepthStencilState(&gds, &wrv_glass_ds_le_))) return false;
+    }
+
+    wrv_shaders_dir_ = shader_dir;
     wrv_enabled_ = true;
     std::cout << "Initialized WRV replay pipeline from " << shader_dir.string() << "\n";
     return true;
@@ -2400,6 +2702,31 @@ class FrameReplayer {
     auto rit = resources_.find(static_cast<uint32_t>(vit->second.record.resource_id));
     if (rit == resources_.end()) return false;
     return rit->second.meta.width == 1505u && rit->second.meta.height == 847u;
+  }
+
+  bool IsForwardGlassDraw(const CmdDraw& cmd) const {
+    if (cmd.vs_id == kInvalidId || cmd.ps_id == kInvalidId || cmd.rtv_count == 0u || cmd.dsv_id == kInvalidId) {
+      return false;
+    }
+    auto ps_it = shaders_.find(static_cast<uint32_t>(cmd.ps_id));
+    if (ps_it == shaders_.end() || (!ps_it->second.has_forward_u7 && ps_it->second.crc32 != kGlassPsCrc)) {
+      return false;
+    }
+    if (cmd.blend_state_id == kInvalidId || cmd.ds_state_id == kInvalidId) return false;
+    auto bs_it = blend_states_.find(static_cast<uint32_t>(cmd.blend_state_id));
+    auto ds_it = ds_states_.find(static_cast<uint32_t>(cmd.ds_state_id));
+    if (bs_it == blend_states_.end() || ds_it == ds_states_.end()) return false;
+    D3D11_BLEND_DESC bdesc = {};
+    bs_it->second->GetDesc(&bdesc);
+    if (!bdesc.RenderTarget[0].BlendEnable) return false;
+    D3D11_DEPTH_STENCIL_DESC ddesc = {};
+    ds_it->second->GetDesc(&ddesc);
+    if (ddesc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO) return false;
+    auto vit = views_.find(static_cast<uint32_t>(cmd.rtvs[0]));
+    if (vit == views_.end()) return false;
+    auto rit = resources_.find(static_cast<uint32_t>(vit->second.record.resource_id));
+    if (rit == resources_.end()) return false;
+    return rit->second.meta.width == wrv_lighting_w_ && rit->second.meta.height == wrv_lighting_h_;
   }
 
   void UploadWrvProbeAndClipmap() {
@@ -2569,6 +2896,17 @@ class FrameReplayer {
     ID3D11ShaderResourceView* mrt0_srv = FindSrvByFormat(lighting_cmd.ps_srvs, false, true);
     wrv_lighting_depth_srv_ = depth_srv;
     wrv_lighting_mrt0_srv_ = mrt0_srv;
+    if (depth_srv) {
+      ComPtr<ID3D11Resource> d_res;
+      depth_srv->GetResource(&d_res);
+      ComPtr<ID3D11Texture2D> d_tex;
+      if (SUCCEEDED(d_res.As(&d_tex))) {
+        D3D11_TEXTURE2D_DESC d_desc = {};
+        d_tex->GetDesc(&d_desc);
+        wrv_lighting_w_ = d_desc.Width;
+        wrv_lighting_h_ = d_desc.Height;
+      }
+    }
 
     if (lit_srv && depth_srv) {
       std::cout << std::format("RunProbeColourAndMips: lit_srv=ok depth_srv=ok mrt0_srv={}\n",
@@ -2761,6 +3099,1736 @@ class FrameReplayer {
     }
   }
 
+  void SaveGlassExportPng(ID3D11Texture2D* tex, uint32_t w, uint32_t h, const fs::path& out_path) {
+    D3D11_TEXTURE2D_DESC sd = {};
+    sd.Width = w;
+    sd.Height = h;
+    sd.MipLevels = 1u;
+    sd.ArraySize = 1u;
+    sd.Format = DXGI_FORMAT_R32_UINT;
+    sd.SampleDesc.Count = 1u;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(device_->CreateTexture2D(&sd, nullptr, &staging))) return;
+    context_->CopyResource(staging.Get(), tex);
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    if (FAILED(context_->Map(staging.Get(), 0u, D3D11_MAP_READ, 0u, &m))) return;
+
+    uint64_t nonzero = 0u;
+    float min_depth = std::numeric_limits<float>::infinity();
+    float max_depth = -std::numeric_limits<float>::infinity();
+    float min_lod = std::numeric_limits<float>::infinity();
+    float max_lod = -std::numeric_limits<float>::infinity();
+    std::vector<uint8_t> bgra(static_cast<size_t>(w) * h * 4u, 0u);
+    for (uint32_t y = 0u; y < h; ++y) {
+      const uint32_t* srow = reinterpret_cast<const uint32_t*>(
+          static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch);
+      uint8_t* drow = bgra.data() + static_cast<size_t>(y) * w * 4u;
+      for (uint32_t x = 0u; x < w; ++x) {
+        const uint32_t packed = srow[x];
+        if (packed != 0u) {
+          ++nonzero;
+          const float depth = static_cast<float>(packed >> 8u) * (1.0f / 16777215.0f);
+          const float lod = static_cast<float>(packed & 0xFFu) * (1.0f / 16.0f);
+          min_depth = std::min(min_depth, depth);
+          max_depth = std::max(max_depth, depth);
+          min_lod = std::min(min_lod, lod);
+          max_lod = std::max(max_lod, lod);
+          drow[x * 4u + 0u] = 255u;
+          drow[x * 4u + 1u] = ClampUnorm8(lod / 16.0f);
+          drow[x * 4u + 2u] = ClampUnorm8(depth * 20.0f);
+          drow[x * 4u + 3u] = 255u;
+        } else {
+          drow[x * 4u + 3u] = 255u;
+        }
+      }
+    }
+    context_->Unmap(staging.Get(), 0u);
+
+    if (nonzero > 0u) {
+      std::cout << std::format(
+          "glass_u7_export: nonzero={} / {} depth=[{:.6f}, {:.6f}] lod=[{:.3f}, {:.3f}]\n",
+          nonzero, static_cast<uint64_t>(w) * h, min_depth, max_depth, min_lod, max_lod);
+    } else {
+      std::cout << std::format("glass_u7_export: nonzero=0 / {}\n", static_cast<uint64_t>(w) * h);
+    }
+    if (SavePngBgra8(out_path, w, h, bgra)) {
+      std::cout << "Saved " << out_path.string() << "\n";
+    }
+  }
+
+  void LogFrrStats(const char* label, ID3D11Texture2D* tex, uint32_t w, uint32_t h) {
+    D3D11_TEXTURE2D_DESC sd = {};
+    sd.Width = w;
+    sd.Height = h;
+    sd.MipLevels = 1u;
+    sd.ArraySize = 1u;
+    sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    sd.SampleDesc.Count = 1u;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(device_->CreateTexture2D(&sd, nullptr, &staging))) return;
+    context_->CopyResource(staging.Get(), tex);
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    if (FAILED(context_->Map(staging.Get(), 0u, D3D11_MAP_READ, 0u, &m))) return;
+
+    uint64_t valid_px = 0u;
+    uint64_t nonzero_rgb = 0u;
+    uint64_t hole_px = 0u;
+    double luma_sum = 0.0;
+    double luma_sum_valid = 0.0;
+    for (uint32_t y = 0u; y < h; ++y) {
+      const uint16_t* srow = reinterpret_cast<const uint16_t*>(
+          static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch);
+      for (uint32_t x = 0u; x < w; ++x) {
+        const float r = HalfToFloat(srow[x * 4u + 0u]);
+        const float g = HalfToFloat(srow[x * 4u + 1u]);
+        const float b = HalfToFloat(srow[x * 4u + 2u]);
+        const float a = HalfToFloat(srow[x * 4u + 3u]);
+        if (a > 0.0f) {
+          ++valid_px;
+          if (a < 0.75f) ++hole_px;
+          const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+          if (std::isfinite(luma)) luma_sum_valid += luma;
+        }
+        if (r > 0.0f || g > 0.0f || b > 0.0f) {
+          ++nonzero_rgb;
+          const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+          if (std::isfinite(luma)) luma_sum += luma;
+        }
+      }
+    }
+    context_->Unmap(staging.Get(), 0u);
+    std::cout << std::format(
+        "{}: nonzero_rgb={} valid(a>0)={} holes(0<a<0.75)={} mean_luma_nz={:.5f} mean_luma_valid={:.5f}\n",
+        label, nonzero_rgb, valid_px, hole_px,
+        nonzero_rgb > 0u ? (luma_sum / static_cast<double>(nonzero_rgb)) : 0.0,
+        valid_px > 0u ? (luma_sum_valid / static_cast<double>(valid_px)) : 0.0);
+  }
+
+  void RunForwardGlassTrace(const fs::path& out_dir) {
+    if (wrv_glass_draws_.empty() || !wrv_glass_trace_cs_ || !wrv_glass_filter_cs_) return;
+    const uint32_t ww = wrv_lighting_w_;
+    const uint32_t wh = wrv_lighting_h_;
+    if (ww == 0u || wh == 0u || !wrv_lighting_depth_srv_ || !wrv_lighting_mrt0_srv_) {
+      std::cerr << "Warning: missing lighting depth/mrt0 for forward glass trace.\n";
+      return;
+    }
+
+    UnbindRenderTargets();
+    UnbindAllSrvs();
+    UnbindComputeUavs();
+
+    // Create lod_export (R32_UINT), frr_raw & frr_filtered (RGBA16F), and replay_tmp RTV.
+    D3D11_TEXTURE2D_DESC u32_desc = {};
+    u32_desc.Width = ww;
+    u32_desc.Height = wh;
+    u32_desc.MipLevels = 1u;
+    u32_desc.ArraySize = 1u;
+    u32_desc.Format = DXGI_FORMAT_R32_UINT;
+    u32_desc.SampleDesc.Count = 1u;
+    u32_desc.Usage = D3D11_USAGE_DEFAULT;
+    u32_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    ComPtr<ID3D11Texture2D> lod_tex;
+    ComPtr<ID3D11ShaderResourceView> lod_srv;
+    ComPtr<ID3D11UnorderedAccessView> lod_uav;
+    if (FAILED(device_->CreateTexture2D(&u32_desc, nullptr, &lod_tex)) ||
+        FAILED(device_->CreateShaderResourceView(lod_tex.Get(), nullptr, &lod_srv)) ||
+        FAILED(device_->CreateUnorderedAccessView(lod_tex.Get(), nullptr, &lod_uav))) {
+      std::cerr << "Failed to create glass lod_export target.\n";
+      return;
+    }
+
+    D3D11_TEXTURE2D_DESC frr_desc = u32_desc;
+    frr_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    ComPtr<ID3D11Texture2D> frr_raw_tex, frr_filt_tex;
+    ComPtr<ID3D11ShaderResourceView> frr_raw_srv, frr_filt_srv;
+    ComPtr<ID3D11UnorderedAccessView> frr_raw_uav, frr_filt_uav;
+    if (FAILED(device_->CreateTexture2D(&frr_desc, nullptr, &frr_raw_tex)) ||
+        FAILED(device_->CreateShaderResourceView(frr_raw_tex.Get(), nullptr, &frr_raw_srv)) ||
+        FAILED(device_->CreateUnorderedAccessView(frr_raw_tex.Get(), nullptr, &frr_raw_uav)) ||
+        FAILED(device_->CreateTexture2D(&frr_desc, nullptr, &frr_filt_tex)) ||
+        FAILED(device_->CreateShaderResourceView(frr_filt_tex.Get(), nullptr, &frr_filt_srv)) ||
+        FAILED(device_->CreateUnorderedAccessView(frr_filt_tex.Get(), nullptr, &frr_filt_uav))) {
+      std::cerr << "Failed to create glass frr targets.\n";
+      return;
+    }
+
+    D3D11_TEXTURE2D_DESC tmp_desc = u32_desc;
+    tmp_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    tmp_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> replay_tmp_tex, replay1_tex, replay1_mag_tex;
+    ComPtr<ID3D11RenderTargetView> replay_tmp_rtv, replay1_rtv, replay1_mag_rtv;
+    if (FAILED(device_->CreateTexture2D(&tmp_desc, nullptr, &replay_tmp_tex)) ||
+        FAILED(device_->CreateRenderTargetView(replay_tmp_tex.Get(), nullptr, &replay_tmp_rtv)) ||
+        FAILED(device_->CreateTexture2D(&tmp_desc, nullptr, &replay1_tex)) ||
+        FAILED(device_->CreateRenderTargetView(replay1_tex.Get(), nullptr, &replay1_rtv)) ||
+        FAILED(device_->CreateTexture2D(&tmp_desc, nullptr, &replay1_mag_tex)) ||
+        FAILED(device_->CreateRenderTargetView(replay1_mag_tex.Get(), nullptr, &replay1_mag_rtv))) {
+      std::cerr << "Failed to create glass replay_tmp/replay1 RTVs.\n";
+      return;
+    }
+
+    // Create exact blend states matching wrv_forward.hpp.
+    ComPtr<ID3D11BlendState> glass_alpha_bs, glass_premul_bs;
+    {
+      D3D11_BLEND_DESC bd = {};
+      bd.RenderTarget[0].BlendEnable = TRUE;
+      bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+      bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+      bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+      bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+      bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+      bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+      bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+      device_->CreateBlendState(&bd, &glass_alpha_bs);
+      bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+      device_->CreateBlendState(&bd, &glass_premul_bs);
+    }
+
+    // Diagnostic: print recorded state for each glass draw & disassemble its PS DXBC.
+    for (size_t gi = 0u; gi < wrv_glass_draws_.size(); ++gi) {
+      const CmdDraw& gd = wrv_glass_draws_[gi];
+      int32_t rtv_res = kInvalidId, dsv_res = kInvalidId;
+      if (gd.rtv_count > 0u) {
+        if (auto it = views_.find(static_cast<uint32_t>(gd.rtvs[0])); it != views_.end()) rtv_res = it->second.record.resource_id;
+      }
+      if (auto it = views_.find(static_cast<uint32_t>(gd.dsv_id)); it != views_.end()) dsv_res = it->second.record.resource_id;
+      std::cout << std::format(
+          "GLASS_DRAW[{}]: draw={} vs_id={} (0x{:08X}) ps_id={} (0x{:08X}) rtv0={} (res={}) dsv={} (res={}) "
+          "bs_id={} ds_id={} rs_id={} vp_count={}",
+          gi, gd.draw_index, gd.vs_id, GetShaderCrc(gd.vs_id), gd.ps_id, GetShaderCrc(gd.ps_id),
+          gd.rtv_count > 0u ? gd.rtvs[0] : kInvalidId, rtv_res, gd.dsv_id, dsv_res,
+          gd.blend_state_id, gd.ds_state_id, gd.rs_state_id, gd.viewport_count);
+      if (gd.viewport_count > 0u) {
+        std::cout << std::format(" vp0=({:.1f},{:.1f},{:.1f}x{:.1f},{:.3f}..{:.3f})",
+                                 gd.viewports[0].TopLeftX, gd.viewports[0].TopLeftY,
+                                 gd.viewports[0].Width, gd.viewports[0].Height,
+                                 gd.viewports[0].MinDepth, gd.viewports[0].MaxDepth);
+      }
+      std::cout << "\n";
+      if (auto it = blend_states_.find(static_cast<uint32_t>(gd.blend_state_id)); it != blend_states_.end()) {
+        D3D11_BLEND_DESC bd = {};
+        it->second->GetDesc(&bd);
+        const auto& rt0 = bd.RenderTarget[0];
+        std::cout << std::format("  BLEND rt0: en={} src={} dst={} op={} srcA={} dstA={} opA={} mask=0x{:X} indep={}\n",
+                                 rt0.BlendEnable, static_cast<int>(rt0.SrcBlend), static_cast<int>(rt0.DestBlend),
+                                 static_cast<int>(rt0.BlendOp), static_cast<int>(rt0.SrcBlendAlpha),
+                                 static_cast<int>(rt0.DestBlendAlpha), static_cast<int>(rt0.BlendOpAlpha),
+                                 rt0.RenderTargetWriteMask, bd.IndependentBlendEnable);
+      }
+      if (auto it = ds_states_.find(static_cast<uint32_t>(gd.ds_state_id)); it != ds_states_.end()) {
+        D3D11_DEPTH_STENCIL_DESC dd = {};
+        it->second->GetDesc(&dd);
+        std::cout << std::format("  DS: en={} write={} func={} stencil={}\n",
+                                 dd.DepthEnable, static_cast<int>(dd.DepthWriteMask),
+                                 static_cast<int>(dd.DepthFunc), dd.StencilEnable);
+      }
+      if (auto it = rs_states_.find(static_cast<uint32_t>(gd.rs_state_id)); it != rs_states_.end()) {
+        D3D11_RASTERIZER_DESC rd = {};
+        it->second->GetDesc(&rd);
+        std::cout << std::format("  RS: fill={} cull={} ccw={} dbias={} dclip={} scissor={}\n",
+                                 static_cast<int>(rd.FillMode), static_cast<int>(rd.CullMode),
+                                 rd.FrontCounterClockwise, rd.DepthBias, rd.DepthClipEnable, rd.ScissorEnable);
+      }
+      if (gi == 0u) {
+        if (gd.ps_cbs[0].valid && gd.ps_cbs[0].data_size >= 768u) {
+          float mc[4] = {};
+          std::memcpy(mc, cb_data_.data() + gd.ps_cbs[0].data_offset + 752u, sizeof(mc));
+          std::cout << std::format("  GLASS_DRAW[0] PS cb0[47] mapColor_g=({:.5f},{:.5f},{:.5f},{:.5f}) data_size={}\n",
+                                   mc[0], mc[1], mc[2], mc[3], gd.ps_cbs[0].data_size);
+        } else {
+          std::cout << std::format("  GLASS_DRAW[0] PS cb0 valid={} data_size={}\n",
+                                   gd.ps_cbs[0].valid ? 1 : 0, gd.ps_cbs[0].data_size);
+        }
+        if (gd.ps_cbs[5].valid && gd.ps_cbs[5].data_size > 0u) {
+          const uint32_t max_rows = std::min(9u, gd.ps_cbs[5].data_size / 16u);
+          std::cout << std::format("  GLASS_DRAW[0] PS cb5 valid=1 data_size={} (printing {} rows):\n",
+                                   gd.ps_cbs[5].data_size, max_rows);
+          for (uint32_t row = 0u; row < max_rows; ++row) {
+            float v[4] = {};
+            std::memcpy(v, cb_data_.data() + gd.ps_cbs[5].data_offset + static_cast<size_t>(row) * 16u, sizeof(v));
+            std::cout << std::format("    cb5[{}] = ({:.6f}, {:.6f}, {:.6f}, {:.6f})\n",
+                                     row, v[0], v[1], v[2], v[3]);
+          }
+        } else {
+          std::cout << std::format("  GLASS_DRAW[0] PS cb5 valid={} data_size={}\n",
+                                   gd.ps_cbs[5].valid ? 1 : 0, gd.ps_cbs[5].data_size);
+        }
+        if (wrv_lighting_cb_scene_.valid && wrv_lighting_cb_scene_.data_size >= 768u) {
+          float mc[4] = {};
+          std::memcpy(mc, cb_data_.data() + wrv_lighting_cb_scene_.data_offset + 752u, sizeof(mc));
+          std::cout << std::format("  LIGHTING cb0[47] mapColor_g=({:.5f},{:.5f},{:.5f},{:.5f})\n",
+                                   mc[0], mc[1], mc[2], mc[3]);
+        }
+        if (auto sit = shaders_.find(static_cast<uint32_t>(gd.ps_id)); sit != shaders_.end() && !sit->second.dxbc.empty()) {
+          ComPtr<ID3DBlob> disasm;
+          if (SUCCEEDED(D3DDisassemble(sit->second.dxbc.data(), sit->second.dxbc.size(), 0u, nullptr, &disasm)) && disasm) {
+            const std::string text(static_cast<const char*>(disasm->GetBufferPointer()), disasm->GetBufferSize());
+            const fs::path dis_path = out_dir / std::format("ps_{}_0x{:08X}_disasm.txt", gd.ps_id, sit->second.crc32);
+            std::ofstream ofs(dis_path, std::ios::binary);
+            ofs << text;
+            std::cout << std::format("Saved glass PS disasm ({} bytes) to {}\n", text.size(), dis_path.string());
+            std::cout << "  has_forward_u7=" << (sit->second.has_forward_u7 ? 1 : 0) << "\n";
+          }
+        }
+      }
+    }
+
+    // Copy lit scene RTV0 (glass_draws[0].rtvs[0]) into a ww x wh RGBA16F SRV (scene_copy_srv).
+    ComPtr<ID3D11Texture2D> scene_copy_tex;
+    ComPtr<ID3D11ShaderResourceView> scene_copy_srv;
+    if (auto it = resources_.find(static_cast<uint32_t>(wrv_glass_rtv0_res_id_));
+        it != resources_.end() && it->second.tex2d) {
+      D3D11_TEXTURE2D_DESC lit_desc = {};
+      it->second.tex2d->GetDesc(&lit_desc);
+      D3D11_TEXTURE2D_DESC copy_desc = frr_desc;
+      copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      if (SUCCEEDED(device_->CreateTexture2D(&copy_desc, nullptr, &scene_copy_tex)) &&
+          SUCCEEDED(device_->CreateShaderResourceView(scene_copy_tex.Get(), nullptr, &scene_copy_srv))) {
+        D3D11_BOX box = {0u, 0u, 0u, std::min(ww, lit_desc.Width), std::min(wh, lit_desc.Height), 1u};
+        context_->CopySubresourceRegion(scene_copy_tex.Get(), 0u, 0u, 0u, 0u, it->second.tex2d.Get(), 0u, &box);
+        std::cout << std::format("Copied glass RTV0 res={} ({}x{} fmt={}) -> scene_copy_srv ({}x{} RGBA16F).\n",
+                                 wrv_glass_rtv0_res_id_, lit_desc.Width, lit_desc.Height,
+                                 static_cast<uint32_t>(lit_desc.Format), ww, wh);
+      }
+    }
+
+    // Step 1: Clear lod_export to 0 and re-issue glass_draws with u7 = lod_uav.
+    const UINT zero_u[4] = {0u, 0u, 0u, 0u};
+    const float zero_f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    context_->ClearUnorderedAccessViewUint(lod_uav.Get(), zero_u);
+    context_->ClearRenderTargetView(replay_tmp_rtv.Get(), zero_f);
+
+    const UINT init0 = 0u;
+    ID3D11DepthStencilView* glass_dsv = GetDsv(wrv_glass_draws_[0].dsv_id);
+    ID3D11DepthStencilState* glass_ds = wrv_depth_inverted_ ? wrv_glass_ds_ge_.Get() : wrv_glass_ds_le_.Get();
+    auto draw_glass_list = [&](ID3D11RenderTargetView* target_rtv, ID3D11UnorderedAccessView* u7_uav_ptr,
+                               ID3D11ShaderResourceView* t49_srv, ID3D11ShaderResourceView* t50_srv) {
+      ID3D11RenderTargetView* rtvs_local[1] = {target_rtv};
+      if (u7_uav_ptr != nullptr) {
+        ID3D11UnorderedAccessView* u7_arr[1] = {u7_uav_ptr};
+        context_->OMSetRenderTargetsAndUnorderedAccessViews(1u, rtvs_local, glass_dsv, 7u, 1u, u7_arr, &init0);
+      } else {
+        context_->OMSetRenderTargets(1u, rtvs_local, glass_dsv);
+      }
+      context_->OMSetDepthStencilState(glass_ds, 0u);
+      for (const CmdDraw& gcmd : wrv_glass_draws_) {
+        bool premul = false;
+        if (auto bit = blend_states_.find(static_cast<uint32_t>(gcmd.blend_state_id)); bit != blend_states_.end()) {
+          D3D11_BLEND_DESC bd = {};
+          bit->second->GetDesc(&bd);
+          premul = bd.RenderTarget[0].BlendEnable && bd.RenderTarget[0].SrcBlend == D3D11_BLEND_ONE;
+        }
+        context_->OMSetBlendState(premul ? glass_premul_bs.Get() : glass_alpha_bs.Get(), zero_f, 0xFFFFFFFFu);
+
+        context_->IASetPrimitiveTopology(static_cast<D3D11_PRIMITIVE_TOPOLOGY>(gcmd.topology));
+        context_->IASetInputLayout(GetOrCreateInputLayout(gcmd.input_layout_id, gcmd.vs_id));
+        if (gcmd.ib_dyn_size > 0u) {
+          ID3D11Buffer* ib = UploadDynamicSlice(&dyn_ib_, D3D11_BIND_INDEX_BUFFER, gcmd.ib_dyn_offset, gcmd.ib_dyn_size);
+          context_->IASetIndexBuffer(ib, static_cast<DXGI_FORMAT>(gcmd.ib_format), 0u);
+        } else if (gcmd.ib_resource_id != kInvalidId) {
+          context_->IASetIndexBuffer(GetBuffer(gcmd.ib_resource_id), static_cast<DXGI_FORMAT>(gcmd.ib_format),
+                                     gcmd.ib_offset);
+        } else {
+          context_->IASetIndexBuffer(nullptr, DXGI_FORMAT_UNKNOWN, 0u);
+        }
+
+        const uint32_t vb_count = std::min(gcmd.vb_count, kMaxVbs);
+        std::array<ID3D11Buffer*, kMaxVbs> vbs = {};
+        std::array<UINT, kMaxVbs> strides = {};
+        std::array<UINT, kMaxVbs> offsets = {};
+        for (uint32_t i = 0u; i < vb_count; ++i) {
+          const VbBinding& vb = gcmd.vbs[i];
+          strides[i] = vb.stride;
+          if (vb.dyn_size > 0u) {
+            vbs[i] = UploadDynamicSlice(&dyn_vbs_[i], D3D11_BIND_VERTEX_BUFFER, vb.dyn_offset, vb.dyn_size);
+            offsets[i] = 0u;
+          } else {
+            vbs[i] = GetBuffer(vb.resource_id);
+            offsets[i] = vb.offset;
+          }
+        }
+        context_->IASetVertexBuffers(0u, kMaxVbs, vbs.data(), strides.data(), offsets.data());
+
+        auto bind_vs = shaders_.find(static_cast<uint32_t>(gcmd.vs_id));
+        context_->VSSetShader((bind_vs != shaders_.end()) ? bind_vs->second.vs.Get() : nullptr, nullptr, 0u);
+        auto bind_ps = shaders_.find(static_cast<uint32_t>(gcmd.ps_id));
+        context_->PSSetShader((bind_ps != shaders_.end()) ? bind_ps->second.ps.Get() : nullptr, nullptr, 0u);
+        context_->GSSetShader(nullptr, nullptr, 0u);
+
+        ID3D11RasterizerState* rs = nullptr;
+        if (gcmd.rs_state_id != kInvalidId) {
+          if (auto it = rs_states_.find(static_cast<uint32_t>(gcmd.rs_state_id)); it != rs_states_.end()) {
+            rs = it->second.Get();
+          }
+        }
+        context_->RSSetState(rs);
+        const uint32_t vp_count = std::min(gcmd.viewport_count, kMaxViewports);
+        context_->RSSetViewports(vp_count, (vp_count > 0u) ? gcmd.viewports : nullptr);
+        const uint32_t sc_count = std::min(gcmd.scissor_count, kMaxScissors);
+        context_->RSSetScissorRects(sc_count, (sc_count > 0u) ? gcmd.scissors : nullptr);
+
+        BindConstantBuffers(ShaderStage::VS, gcmd.vs_cbs);
+        BindConstantBuffers(ShaderStage::PS, gcmd.ps_cbs);
+
+        std::array<ID3D11ShaderResourceView*, kMaxSrvs> vs_srvs = {};
+        std::array<ID3D11ShaderResourceView*, kMaxSrvs> ps_srvs = {};
+        std::array<ID3D11SamplerState*, kMaxSamplers> vs_samps = {};
+        std::array<ID3D11SamplerState*, kMaxSamplers> ps_samps = {};
+        for (uint32_t i = 0u; i < kMaxSrvs; ++i) {
+          vs_srvs[i] = GetSrv(gcmd.vs_srvs[i]);
+          ps_srvs[i] = GetSrv(gcmd.ps_srvs[i]);
+        }
+        for (uint32_t i = 0u; i < kMaxSamplers; ++i) {
+          vs_samps[i] = GetSampler(gcmd.vs_samplers[i]);
+          ps_samps[i] = GetSampler(gcmd.ps_samplers[i]);
+        }
+        context_->VSSetShaderResources(0u, kMaxSrvs, vs_srvs.data());
+        context_->PSSetShaderResources(0u, kMaxSrvs, ps_srvs.data());
+        if constexpr (kMaxSrvs <= 20u) {
+          ID3D11ShaderResourceView* t20_srv = default_t20_3d_srv_.Get();
+          context_->PSSetShaderResources(20u, 1u, &t20_srv);
+        }
+        if constexpr (kMaxSrvs <= 26u) {
+          ID3D11ShaderResourceView* t26_srv = default_t26_3d_srv_.Get();
+          context_->PSSetShaderResources(26u, 1u, &t26_srv);
+        }
+        ID3D11ShaderResourceView* frr_pair[2] = {t49_srv, t50_srv};
+        context_->PSSetShaderResources(49u, 2u, frr_pair);
+        context_->VSSetSamplers(0u, kMaxSamplers, vs_samps.data());
+        context_->PSSetSamplers(0u, kMaxSamplers, ps_samps.data());
+
+        switch (static_cast<DrawKind>(gcmd.draw_kind)) {
+          case DrawKind::Draw:
+            context_->Draw(gcmd.count, gcmd.first);
+            break;
+          case DrawKind::DrawIndexed:
+            context_->DrawIndexed(gcmd.count, gcmd.first, gcmd.vertex_offset);
+            break;
+          case DrawKind::DrawInstanced:
+            context_->DrawInstanced(gcmd.count, gcmd.instance_count, gcmd.first, gcmd.first_instance);
+            break;
+          case DrawKind::DrawIndexedInstanced:
+            context_->DrawIndexedInstanced(gcmd.count, gcmd.instance_count, gcmd.first,
+                                           gcmd.vertex_offset, gcmd.first_instance);
+            break;
+        }
+      }
+    };
+
+    draw_glass_list(replay_tmp_rtv.Get(), lod_uav.Get(), nullptr, nullptr);
+
+    UnbindRenderTargets();
+    UnbindAllSrvs();
+    context_->Flush();
+
+    SaveGlassExportPng(lod_tex.Get(), ww, wh, out_dir / "glass_u7_export.png");
+
+    // Inline diagnostic CS: measure exact reconstructed normal and reflection_dir
+    // from wrv_forward_trace.cs_5_0.hlsl on all lod_export != 0 pixels.
+    {
+      static constexpr const char kGlassNormalDiagCsSource[] = R"hlsl(
+Texture2D<uint> g_lod_export : register(t0);
+RWTexture2D<float4> g_diag_out : register(u0);
+
+cbuffer cb_scene : register(b0)
+{
+  float4x4 view_g : packoffset(c0);
+  float4x4 viewInv_g : packoffset(c4);
+  float4x4 proj_g : packoffset(c8);
+  float4x4 projInv_g : packoffset(c12);
+  float4x4 viewProjInv_g : packoffset(c20);
+  float2 resolutionScaling_g : packoffset(c49);
+};
+
+cbuffer DiagDims : register(b1)
+{
+  uint2 g_dims;
+  uint2 g_pad;
+};
+
+[numthreads(8, 8, 1)]
+void main(uint2 trace_p : SV_DispatchThreadID)
+{
+  const uint full_w = g_dims.x;
+  const uint full_h = g_dims.y;
+  if (full_w == 0u || full_h == 0u || trace_p.x >= full_w || trace_p.y >= full_h) return;
+
+  const uint packed = g_lod_export.Load(int3(trace_p, 0));
+  if (packed == 0u)
+  {
+    g_diag_out[trace_p] = float4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+
+  const float depth = float(packed >> 8u) * (1.0 / 16777215.0);
+  const float2 uv = (float2(trace_p) + 0.5) / float2(full_w, full_h);
+  const float4 world_h = mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0), viewProjInv_g);
+  const float3 position = world_h.xyz / max(world_h.w, 1e-6);
+  const float3 camera = float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32);
+  const float3 view_dir = normalize(position - camera);
+
+  const int2 offsets[4] = {int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
+  float3 neighbours[4] = {position, position, position, position};
+  bool valid[4] = {false, false, false, false};
+  float3 r1_neighbours[4] = {position, position, position, position};
+  float r1_depth_diff[4] = {1e30, 1e30, 1e30, 1e30};
+  bool r1_valid[4] = {false, false, false, false};
+  const float depth_tolerance = max(depth * 0.12, 2e-4);
+  [unroll]
+  for (uint i = 0u; i < 4u; ++i)
+  {
+    for (uint r = 1u; r <= 3u; ++r)
+    {
+      const int2 coord = int2(trace_p) + offsets[i] * (int)r;
+      if (coord.x < 0 || coord.y < 0 || coord.x >= (int)full_w || coord.y >= (int)full_h) break;
+      const uint neighbour_packed = g_lod_export.Load(int3(coord, 0));
+      if (neighbour_packed == 0u) break;
+      const float neighbour_depth = float(neighbour_packed >> 8u) * (1.0 / 16777215.0);
+      const float depth_diff = abs(neighbour_depth - depth);
+      if (r > 1u && depth_diff > depth_tolerance) break;
+      const float2 neighbour_uv = (float2(coord) + 0.5) / float2(full_w, full_h);
+      const float4 neighbour_world_h =
+          mul(float4(neighbour_uv.x * 2.0 - 1.0, 1.0 - neighbour_uv.y * 2.0, neighbour_depth, 1.0), viewProjInv_g);
+      const float3 neighbour_world = neighbour_world_h.xyz / max(neighbour_world_h.w, 1e-6);
+      if (r == 1u)
+      {
+        r1_neighbours[i] = neighbour_world;
+        r1_depth_diff[i] = depth_diff;
+        r1_valid[i] = true;
+        if (depth_diff > depth_tolerance) break;
+      }
+      neighbours[i] = neighbour_world;
+      valid[i] = true;
+    }
+  }
+  float3 dx = 0.0;
+  float3 dy = 0.0;
+  bool dx_valid = false;
+  bool dy_valid = false;
+  if (valid[0] && valid[1])
+  {
+    dx = neighbours[1] - neighbours[0];
+    dx_valid = true;
+  }
+  else if (valid[1])
+  {
+    dx = neighbours[1] - position;
+    dx_valid = true;
+  }
+  else if (valid[0])
+  {
+    dx = position - neighbours[0];
+    dx_valid = true;
+  }
+  else if (r1_valid[0] || r1_valid[1])
+  {
+    const bool use_right = r1_valid[1] && (!r1_valid[0] || r1_depth_diff[1] <= r1_depth_diff[0]);
+    dx = use_right ? (r1_neighbours[1] - position) : (position - r1_neighbours[0]);
+    dx_valid = true;
+  }
+  if (valid[2] && valid[3])
+  {
+    dy = neighbours[3] - neighbours[2];
+    dy_valid = true;
+  }
+  else if (valid[3])
+  {
+    dy = neighbours[3] - position;
+    dy_valid = true;
+  }
+  else if (valid[2])
+  {
+    dy = position - neighbours[2];
+    dy_valid = true;
+  }
+  else if (r1_valid[2] || r1_valid[3])
+  {
+    const bool use_down = r1_valid[3] && (!r1_valid[2] || r1_depth_diff[3] <= r1_depth_diff[2]);
+    dy = use_down ? (r1_neighbours[3] - position) : (position - r1_neighbours[2]);
+    dy_valid = true;
+  }
+  float3 normal = 0.0;
+  const float3 n = (dx_valid && dy_valid) ? cross(dx, dy) : 0.0;
+  if (dot(n, n) > 1e-10)
+  {
+    normal = normalize(n);
+    if (dot(normal, -view_dir) < 0.0) normal = -normal;
+  }
+  else
+  {
+    normal = -view_dir;
+  }
+
+  const float3 reflection_dir = reflect(view_dir, normal);
+  g_diag_out[trace_p] = float4(normal * 0.5 + 0.5, reflection_dir.y < 0.0 ? 0.5 : 1.0);
+}
+)hlsl";
+
+      ComPtr<ID3DBlob> cs_blob, err_blob;
+      ComPtr<ID3D11ComputeShader> diag_cs;
+      const HRESULT hr_cs = D3DCompile(kGlassNormalDiagCsSource, sizeof(kGlassNormalDiagCsSource) - 1u,
+                                       "GlassNormalDiagCS", nullptr, nullptr, "main", "cs_5_0",
+                                       D3DCOMPILE_OPTIMIZATION_LEVEL3, 0u, &cs_blob, &err_blob);
+      if (FAILED(hr_cs)) {
+        std::cerr << std::format("D3DCompile failed for GlassNormalDiagCS: hr=0x{:08X}\n",
+                                 static_cast<uint32_t>(hr_cs));
+        if (err_blob) {
+          std::cerr << static_cast<const char*>(err_blob->GetBufferPointer()) << "\n";
+        }
+      } else if (SUCCEEDED(device_->CreateComputeShader(cs_blob->GetBufferPointer(),
+                                                        cs_blob->GetBufferSize(), nullptr, &diag_cs))) {
+        ComPtr<ID3D11Texture2D> diag_tex;
+        ComPtr<ID3D11UnorderedAccessView> diag_uav;
+        ComPtr<ID3D11Buffer> dims_cb;
+        D3D11_BUFFER_DESC dims_desc = {};
+        dims_desc.ByteWidth = 16u;
+        dims_desc.Usage = D3D11_USAGE_DEFAULT;
+        dims_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        const uint32_t dims_data[4] = {ww, wh, 0u, 0u};
+        D3D11_SUBRESOURCE_DATA dims_init = {dims_data, 0u, 0u};
+        if (SUCCEEDED(device_->CreateTexture2D(&frr_desc, nullptr, &diag_tex)) &&
+            SUCCEEDED(device_->CreateUnorderedAccessView(diag_tex.Get(), nullptr, &diag_uav)) &&
+            SUCCEEDED(device_->CreateBuffer(&dims_desc, &dims_init, &dims_cb))) {
+          if (wrv_lighting_cb_scene_.valid && wrv_lighting_cb_scene_.data_size > 0u) {
+            const uint32_t clamped = std::min(wrv_lighting_cb_scene_.data_size, kMaxCbBytes);
+            const uint32_t aligned = (clamped + 15u) & ~15u;
+            if (ID3D11Buffer* cs_b0 = GetOrCreateCbBuffer(static_cast<uint32_t>(ShaderStage::CS), 0u, aligned)) {
+              const uint32_t cap = cb_pool_[static_cast<uint32_t>(ShaderStage::CS)][0u].capacity;
+              std::memset(cb_upload_scratch_.data(), 0, cap);
+              std::memcpy(cb_upload_scratch_.data(), cb_data_.data() + wrv_lighting_cb_scene_.data_offset,
+                          std::min(clamped, cap));
+              context_->UpdateSubresource(cs_b0, 0u, nullptr, cb_upload_scratch_.data(), 0u, 0u);
+              context_->CSSetConstantBuffers(0u, 1u, &cs_b0);
+            }
+          }
+          ID3D11Buffer* b1_diag = dims_cb.Get();
+          context_->CSSetConstantBuffers(1u, 1u, &b1_diag);
+          context_->CSSetShader(diag_cs.Get(), nullptr, 0u);
+          ID3D11ShaderResourceView* diag_srv = lod_srv.Get();
+          context_->CSSetShaderResources(0u, 1u, &diag_srv);
+          ID3D11UnorderedAccessView* diag_uav_arr[1] = {diag_uav.Get()};
+          context_->CSSetUnorderedAccessViews(0u, 1u, diag_uav_arr, &init0);
+          context_->Dispatch((ww + 7u) / 8u, (wh + 7u) / 8u, 1u);
+          UnbindComputeUavs();
+          UnbindAllSrvs();
+          context_->Flush();
+
+          D3D11_TEXTURE2D_DESC sd = {};
+          sd.Width = ww;
+          sd.Height = wh;
+          sd.MipLevels = 1u;
+          sd.ArraySize = 1u;
+          sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+          sd.SampleDesc.Count = 1u;
+          sd.Usage = D3D11_USAGE_STAGING;
+          sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+          ComPtr<ID3D11Texture2D> staging;
+          if (SUCCEEDED(device_->CreateTexture2D(&sd, nullptr, &staging))) {
+            context_->CopyResource(staging.Get(), diag_tex.Get());
+            D3D11_MAPPED_SUBRESOURCE m = {};
+            if (SUCCEEDED(context_->Map(staging.Get(), 0u, D3D11_MAP_READ, 0u, &m))) {
+              uint64_t total_px = 0u;
+              uint64_t ny_gt_08 = 0u;
+              uint64_t ny_le_08 = 0u;
+              uint64_t refl_down = 0u;
+              double sum_nx = 0.0;
+              double sum_ny = 0.0;
+              double sum_nz = 0.0;
+              std::vector<uint8_t> bgra(static_cast<size_t>(ww) * wh * 4u, 0u);
+              for (uint32_t y = 0u; y < wh; ++y) {
+                const uint16_t* srow = reinterpret_cast<const uint16_t*>(
+                    static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch);
+                uint8_t* drow = bgra.data() + static_cast<size_t>(y) * ww * 4u;
+                for (uint32_t x = 0u; x < ww; ++x) {
+                  const float er = HalfToFloat(srow[x * 4u + 0u]);
+                  const float eg = HalfToFloat(srow[x * 4u + 1u]);
+                  const float eb = HalfToFloat(srow[x * 4u + 2u]);
+                  const float ea = HalfToFloat(srow[x * 4u + 3u]);
+                  if (ea > 0.0f) {
+                    ++total_px;
+                    const float nx = er * 2.0f - 1.0f;
+                    const float ny = eg * 2.0f - 1.0f;
+                    const float nz = eb * 2.0f - 1.0f;
+                    sum_nx += nx;
+                    sum_ny += ny;
+                    sum_nz += nz;
+                    if (ny > 0.8f) {
+                      ++ny_gt_08;
+                    } else {
+                      ++ny_le_08;
+                    }
+                    if (ea < 0.75f) {
+                      ++refl_down;
+                    }
+                    drow[x * 4u + 0u] = ClampUnorm8(eb);
+                    drow[x * 4u + 1u] = ClampUnorm8(eg);
+                    drow[x * 4u + 2u] = ClampUnorm8(er);
+                    drow[x * 4u + 3u] = 255u;
+                  } else {
+                    drow[x * 4u + 3u] = 255u;
+                  }
+                }
+              }
+              context_->Unmap(staging.Get(), 0u);
+              const double inv = total_px > 0u ? (1.0 / static_cast<double>(total_px)) : 0.0;
+              std::cout << std::format(
+                  "glass_normal_diag: total={} normal.y>0.8={} normal.y<=0.8={} reflection_dir.y<0={} "
+                  "mean_normal=({:.5f}, {:.5f}, {:.5f})\n",
+                  total_px, ny_gt_08, ny_le_08, refl_down, sum_nx * inv, sum_ny * inv, sum_nz * inv);
+              const fs::path norm_path = out_dir / "glass_normal.png";
+              if (SavePngBgra8(norm_path, ww, wh, bgra)) {
+                std::cout << "Saved " << norm_path.string() << "\n";
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Step 1b: Re-run wrv_probe_colour + mips using scene_copy_srv so probe_colour has the real lit scene.
+    UploadWrvProbeAndClipmap();
+    if (scene_copy_srv && wrv_probe_col_cs_ && wrv_probe_mips_cs_) {
+      WrvPassCb col_pass_cb = {};
+      col_pass_cb.pass_flags[1] = wrv_depth_inverted_;
+      col_pass_cb.pass_flags[2] = 1u;  // Sora2nd
+      const float response = 1.0f;
+      std::memcpy(&col_pass_cb.trace_state[2], &response, sizeof(float));
+      col_pass_cb.trace_state[3] = wrv_lighting_mrt0_srv_ ? 1u : 0u;
+      context_->UpdateSubresource(cb_pass_.Get(), 0u, nullptr, &col_pass_cb, 0u, 0u);
+      if (wrv_lighting_cb_scene_.valid && wrv_lighting_cb_scene_.data_size > 0u) {
+        const uint32_t clamped = std::min(wrv_lighting_cb_scene_.data_size, kMaxCbBytes);
+        const uint32_t aligned = (clamped + 15u) & ~15u;
+        if (ID3D11Buffer* cs_b0 = GetOrCreateCbBuffer(static_cast<uint32_t>(ShaderStage::CS), 0u, aligned)) {
+          const uint32_t cap = cb_pool_[static_cast<uint32_t>(ShaderStage::CS)][0u].capacity;
+          std::memset(cb_upload_scratch_.data(), 0, cap);
+          std::memcpy(cb_upload_scratch_.data(), cb_data_.data() + wrv_lighting_cb_scene_.data_offset,
+                      std::min(clamped, cap));
+          context_->UpdateSubresource(cs_b0, 0u, nullptr, cb_upload_scratch_.data(), 0u, 0u);
+          context_->CSSetConstantBuffers(0u, 1u, &cs_b0);
+        }
+      }
+      ID3D11Buffer* b9_col = cb_probe_.Get();
+      ID3D11Buffer* b12_col = cb_pass_.Get();
+      context_->CSSetConstantBuffers(9u, 1u, &b9_col);
+      context_->CSSetConstantBuffers(12u, 1u, &b12_col);
+      context_->CSSetShader(wrv_probe_col_cs_.Get(), nullptr, 0u);
+      ID3D11ShaderResourceView* col_srvs[4] = {scene_copy_srv.Get(), wrv_lighting_depth_srv_,
+                                             wrv_lighting_mrt0_srv_, probe_depth_u32_srv_.Get()};
+      context_->CSSetShaderResources(0u, 4u, col_srvs);
+      ID3D11UnorderedAccessView* uav0 = probe_colour_mip_uavs_[0].Get();
+      context_->CSSetUnorderedAccessViews(0u, 1u, &uav0, &init0);
+      ID3D11SamplerState* s0 = wrv_linear_samp_.Get();
+      context_->CSSetSamplers(0u, 1u, &s0);
+      context_->Dispatch(kProbeRes / 8u, kProbeRes / 8u, 6u);
+      UnbindComputeUavs();
+      UnbindAllSrvs();
+
+      context_->CSSetShader(wrv_probe_mips_cs_.Get(), nullptr, 0u);
+      for (uint32_t mip = 1u; mip < kProbeMips; ++mip) {
+        const uint32_t mw = std::max(1u, kProbeRes >> mip);
+        ID3D11ShaderResourceView* src = probe_colour_mip_srvs_[mip - 1u].Get();
+        ID3D11UnorderedAccessView* dst = probe_colour_mip_uavs_[mip].Get();
+        context_->CSSetShaderResources(0u, 1u, &src);
+        context_->CSSetUnorderedAccessViews(0u, 1u, &dst, &init0);
+        context_->Dispatch((mw + 7u) / 8u, (mw + 7u) / 8u, 6u);
+        UnbindComputeUavs();
+        UnbindAllSrvs();
+      }
+      std::cout << "Re-dispatched wrv_probe_colour + mips from scene_copy_srv.\n";
+    }
+
+    // Step 2: Dispatch wrv_forward_trace.cs_5_0.hlsl (with exact WRV SSR settings).
+    WrvReflectionCb refl_cb = {};
+    refl_cb.dims[0] = ww;
+    refl_cb.dims[1] = wh;
+    refl_cb.dims[2] = ww;
+    refl_cb.dims[3] = wh;
+    refl_cb.flags[0] = 1u;  // Sora2nd
+    refl_cb.flags[1] = wrv_depth_inverted_;
+    refl_cb.flags[2] = 1u;
+    refl_cb.miss[0] = 2.0f;
+    refl_cb.miss[1] = 1.0f;
+    refl_cb.miss[2] = 0.0f;  // t8 unbound for forward trace
+    refl_cb.miss[3] = static_cast<float>(kProbeMips);
+    refl_cb.rough[0] = 1.0f;
+    refl_cb.rough[1] = 1.0f;
+    refl_cb.apply[0] = refl_cb.apply[1] = refl_cb.apply[2] = refl_cb.apply[3] = 1.0f;
+    refl_cb.ssr[0] = 1u;
+    refl_cb.ssr_fade[0] = 0.55f;
+    refl_cb.ssr_fade[1] = 0.20f;
+    refl_cb.ssr_fade[2] = 1.0f;
+    refl_cb.ssr_fade[3] = 1.0f;
+    refl_cb.ssr_hit[0] = 0.10f;
+    refl_cb.ssr_hit[1] = 1.0f;
+    refl_cb.ssr_hit[2] = 0.30f;
+    refl_cb.ssr_hit[3] = 5000.0f;
+    refl_cb.ssr_flags[0] = 128u;
+    context_->UpdateSubresource(cb_refl_.Get(), 0u, nullptr, &refl_cb, 0u, 0u);
+
+    if (wrv_lighting_cb_scene_.valid && wrv_lighting_cb_scene_.data_size > 0u) {
+      const uint32_t clamped = std::min(wrv_lighting_cb_scene_.data_size, kMaxCbBytes);
+      const uint32_t aligned = (clamped + 15u) & ~15u;
+      if (ID3D11Buffer* cs_b0 = GetOrCreateCbBuffer(static_cast<uint32_t>(ShaderStage::CS), 0u, aligned)) {
+        const uint32_t cap = cb_pool_[static_cast<uint32_t>(ShaderStage::CS)][0u].capacity;
+        std::memset(cb_upload_scratch_.data(), 0, cap);
+        std::memcpy(cb_upload_scratch_.data(), cb_data_.data() + wrv_lighting_cb_scene_.data_offset,
+                    std::min(clamped, cap));
+        context_->UpdateSubresource(cs_b0, 0u, nullptr, cb_upload_scratch_.data(), 0u, 0u);
+        context_->CSSetConstantBuffers(0u, 1u, &cs_b0);
+      }
+    }
+    ID3D11Buffer* b9 = cb_probe_.Get();
+    ID3D11Buffer* b10 = cb_refl_.Get();
+    ID3D11Buffer* b11 = cb_clipmap_.Get();
+    ID3D11Buffer* b12 = cb_pass_.Get();
+    context_->CSSetConstantBuffers(9u, 1u, &b9);
+    context_->CSSetConstantBuffers(10u, 1u, &b10);
+    context_->CSSetConstantBuffers(11u, 1u, &b11);
+    context_->CSSetConstantBuffers(12u, 1u, &b12);
+
+    ID3D11ShaderResourceView* trace_srvs[19] = {};
+    trace_srvs[0] = lod_srv.Get();
+    trace_srvs[1] = wrv_lighting_depth_srv_;
+    trace_srvs[2] = wrv_lighting_mrt0_srv_;
+    trace_srvs[3] = wrv_lighting_depth_srv_;
+    trace_srvs[4] = scene_copy_srv.Get();
+    trace_srvs[17] = probe_depth_u32_srv_.Get();
+    trace_srvs[18] = probe_colour_srv_.Get();
+    std::cout << std::format(
+        "TRACE_SRVS: t0(lod)={} t1(depth)={} t2(mrt0)={} t3(hiz)={} t4(scene)={} t17(pdepth)={} t18(pcol)={}\n",
+        lod_srv ? 1 : 0, wrv_lighting_depth_srv_ ? 1 : 0, wrv_lighting_mrt0_srv_ ? 1 : 0,
+        wrv_lighting_depth_srv_ ? 1 : 0, scene_copy_srv ? 1 : 0,
+        probe_depth_u32_srv_ ? 1 : 0, probe_colour_srv_ ? 1 : 0);
+    if (scene_copy_tex) {
+      LogFrrStats("scene_copy_t4", scene_copy_tex.Get(), ww, wh);
+      SaveTexture2DPng(device_.Get(), context_.Get(), scene_copy_tex.Get(), 0u, out_dir / "scene_copy_t4.png");
+    }
+    if (wrv_lighting_mrt0_srv_) {
+      ComPtr<ID3D11Resource> mrt0_res;
+      wrv_lighting_mrt0_srv_->GetResource(&mrt0_res);
+      std::cout << "  wrv_lighting_mrt0_srv_ bound=" << (mrt0_res ? 1 : 0) << "\n";
+    }
+    for (uint32_t slot : {19u, 20u, 26u}) {
+      if (slot >= kMaxSrvs) {
+        std::cout << std::format("  GLASS_DRAW[0] PS t{}: dropped (kMaxSrvs={})\n", slot, kMaxSrvs);
+        continue;
+      }
+      const int32_t sid = wrv_glass_draws_[0].ps_srvs[slot];
+      int32_t rid = kInvalidId;
+      uint32_t rw = 0u, rh = 0u, rd = 0u, rfmt = 0u;
+      if (sid != kInvalidId) {
+        if (auto vit = views_.find(static_cast<uint32_t>(sid)); vit != views_.end()) {
+          rid = vit->second.record.resource_id;
+          if (auto rit = resources_.find(static_cast<uint32_t>(rid)); rit != resources_.end()) {
+            rw = rit->second.meta.width;
+            rh = rit->second.meta.height;
+            rd = rit->second.meta.depth_or_array;
+            rfmt = rit->second.meta.dxgi_format;
+          }
+        }
+      }
+      std::cout << std::format("  GLASS_DRAW[0] PS t{}: srv={} res={} ({}x{}x{} fmt={})\n",
+                               slot, sid, rid, rw, rh, rd, rfmt);
+    }
+    ID3D11SamplerState* samps[3] = {wrv_linear_samp_.Get(), wrv_linear_samp_.Get(), wrv_point_samp_.Get()};
+    context_->CSSetSamplers(0u, 3u, samps);
+
+    // Compile per-pixel WRV forward trace diagnostic compute shader using the exact WRV headers/functions.
+    ComPtr<ID3D11ComputeShader> trace_diag_cs;
+    ComPtr<ID3D11Texture2D> diag_u_tex, diag_f0_tex, diag_f1_tex;
+    ComPtr<ID3D11UnorderedAccessView> diag_u_uav, diag_f0_uav, diag_f1_uav;
+    ComPtr<ID3D11Texture2D> diag_u_stage, diag_f0_stage, diag_f1_stage;
+    {
+      struct WrvDiagInclude : public ID3DInclude {
+        fs::path root_dir;
+        std::unordered_map<const void*, fs::path> parent_dirs;
+        std::unordered_map<const void*, std::vector<uint8_t>> buffers;
+        explicit WrvDiagInclude(fs::path root) : root_dir(std::move(root)) {}
+        HRESULT STDMETHODCALLTYPE Open(D3D_INCLUDE_TYPE /*type*/, LPCSTR filename, LPCVOID parent_data,
+                                       LPCVOID* out_data, UINT* out_bytes) override {
+          fs::path base = root_dir;
+          if (parent_data != nullptr) {
+            if (auto it = parent_dirs.find(parent_data); it != parent_dirs.end()) {
+              base = it->second;
+            }
+          }
+          fs::path candidate = (base / filename).lexically_normal();
+          if (!fs::exists(candidate)) {
+            candidate = (root_dir / filename).lexically_normal();
+          }
+          std::vector<uint8_t> data;
+          if (!ReadBinaryFile(candidate, &data)) {
+            return E_FAIL;
+          }
+          const void* key = data.data();
+          const UINT size = static_cast<UINT>(data.size());
+          parent_dirs[key] = candidate.parent_path();
+          buffers[key] = std::move(data);
+          *out_data = key;
+          *out_bytes = size;
+          return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE Close(LPCVOID data) override {
+          parent_dirs.erase(data);
+          buffers.erase(data);
+          return S_OK;
+        }
+      };
+
+      static constexpr const char kWrvTraceDiagCsSource[] = R"hlsl(
+#define WRV_GI_SH_NO_CBUFFER
+#include "../../include/mrt_normal.hlsli"
+#include "wrv_common.hlsli"
+#include "wrv_gi_sh_common.hlsli"
+#include "wrv_reflection_common.hlsli"
+#include "wrv_reflection_trace.hlsli"
+
+Texture2D<uint> g_lod_export : register(t0);
+Texture2D<float4> g_depth : register(t1);
+Texture2D<uint4> g_mrt0 : register(t2);
+Texture2D<float> g_hiz : register(t3);
+Texture2D<float4> g_scene : register(t4);
+Texture2D<float4> g_motion : register(t5);
+Texture2D<float4> g_sky : register(t7);
+TextureCube<float4> g_env_cube : register(t8);
+StructuredBuffer<uint4> g_refl_world_cache : register(t16);
+Texture2DArray<uint> g_probe_front : register(t17);
+Texture2DArray<float4> g_probe_colour : register(t18);
+
+RWTexture2D<uint4> g_diag_u : register(u0);
+RWTexture2D<float4> g_diag_f0 : register(u1);
+RWTexture2D<float4> g_diag_f1 : register(u2);
+
+SamplerState g_face_sampler : register(s0);
+SamplerState g_linear_sampler : register(s1);
+SamplerState g_point_sampler : register(s2);
+
+cbuffer cb_scene : register(b0)
+{
+  float4x4 view_g : packoffset(c0);
+  float4x4 viewInv_g : packoffset(c4);
+  float4x4 proj_g : packoffset(c8);
+  float4x4 projInv_g : packoffset(c12);
+  float4x4 viewProjInv_g : packoffset(c20);
+  float2 resolutionScaling_g : packoffset(c49);
+};
+
+[numthreads(8, 8, 1)]
+void main(uint2 trace_p : SV_DispatchThreadID)
+{
+  const uint full_w = refl_dims.z;
+  const uint full_h = refl_dims.w;
+  if (full_w == 0u || full_h == 0u || trace_p.x >= full_w || trace_p.y >= full_h) return;
+
+  const uint packed = g_lod_export.Load(int3(trace_p, 0));
+  if (packed == 0u)
+  {
+    g_diag_u[trace_p] = uint4(0u, 0xFFu, 0xFFu, 0xFFu);
+    g_diag_f0[trace_p] = float4(0.0, 0.0, 0.0, 0.0);
+    g_diag_f1[trace_p] = float4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+
+  const float forward_roughness_scale = max(wrv_ao_params.y, 0.0);
+  const bool forward_ssr = wrv_pass_flags.z != 0u;
+  const float depth = float(packed >> 8u) * (1.0 / 16777215.0);
+  const float lod = float(packed & 0xFFu) * (1.0 / 16.0);
+  const float roughness = saturate((lod / max(refl_miss.w - 1.0, 1.0)) * forward_roughness_scale);
+  const float2 uv = (float2(trace_p) + 0.5) / float2(full_w, full_h);
+  const float4 world_h = mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0), viewProjInv_g);
+  const float3 position = world_h.xyz / max(world_h.w, 1e-6);
+  const float3 camera = float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32);
+  const float3 view_dir = normalize(position - camera);
+
+  float3 normal = 0.0;
+  if (wrv_pass_flags.y != 0u)
+  {
+    normal = DecodeFalcomMrtNormalAsGame(g_mrt0.Load(int3(trace_p, 0)).xy);
+  }
+  else
+  {
+    const int2 offsets[4] = {int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
+    float3 neighbours[4] = {position, position, position, position};
+    bool valid[4] = {false, false, false, false};
+    float3 r1_neighbours[4] = {position, position, position, position};
+    float r1_depth_diff[4] = {1e30, 1e30, 1e30, 1e30};
+    bool r1_valid[4] = {false, false, false, false};
+    const float depth_tolerance = max(depth * 0.12, 2e-4);
+    [unroll]
+    for (uint i = 0u; i < 4u; ++i)
+    {
+      for (uint r = 1u; r <= 3u; ++r)
+      {
+        const int2 coord = int2(trace_p) + offsets[i] * (int)r;
+        if (coord.x < 0 || coord.y < 0 || coord.x >= (int)full_w || coord.y >= (int)full_h) break;
+        const uint neighbour_packed = g_lod_export.Load(int3(coord, 0));
+        if (neighbour_packed == 0u) break;
+        const float neighbour_depth = float(neighbour_packed >> 8u) * (1.0 / 16777215.0);
+        const float depth_diff = abs(neighbour_depth - depth);
+        if (r > 1u && depth_diff > depth_tolerance) break;
+        const float2 neighbour_uv = (float2(coord) + 0.5) / float2(full_w, full_h);
+        const float4 neighbour_world_h =
+            mul(float4(neighbour_uv.x * 2.0 - 1.0, 1.0 - neighbour_uv.y * 2.0, neighbour_depth, 1.0), viewProjInv_g);
+        const float3 neighbour_world = neighbour_world_h.xyz / max(neighbour_world_h.w, 1e-6);
+        if (r == 1u)
+        {
+          r1_neighbours[i] = neighbour_world;
+          r1_depth_diff[i] = depth_diff;
+          r1_valid[i] = true;
+          if (depth_diff > depth_tolerance) break;
+        }
+        neighbours[i] = neighbour_world;
+        valid[i] = true;
+      }
+    }
+    float3 dx = 0.0;
+    float3 dy = 0.0;
+    bool dx_valid = false;
+    bool dy_valid = false;
+    if (valid[0] && valid[1])
+    {
+      dx = neighbours[1] - neighbours[0];
+      dx_valid = true;
+    }
+    else if (valid[1])
+    {
+      dx = neighbours[1] - position;
+      dx_valid = true;
+    }
+    else if (valid[0])
+    {
+      dx = position - neighbours[0];
+      dx_valid = true;
+    }
+    else if (r1_valid[0] || r1_valid[1])
+    {
+      const bool use_right = r1_valid[1] && (!r1_valid[0] || r1_depth_diff[1] <= r1_depth_diff[0]);
+      dx = use_right ? (r1_neighbours[1] - position) : (position - r1_neighbours[0]);
+      dx_valid = true;
+    }
+    if (valid[2] && valid[3])
+    {
+      dy = neighbours[3] - neighbours[2];
+      dy_valid = true;
+    }
+    else if (valid[3])
+    {
+      dy = neighbours[3] - position;
+      dy_valid = true;
+    }
+    else if (valid[2])
+    {
+      dy = position - neighbours[2];
+      dy_valid = true;
+    }
+    else if (r1_valid[2] || r1_valid[3])
+    {
+      const bool use_down = r1_valid[3] && (!r1_valid[2] || r1_depth_diff[3] <= r1_depth_diff[2]);
+      dy = use_down ? (r1_neighbours[3] - position) : (position - r1_neighbours[2]);
+      dy_valid = true;
+    }
+    const float3 n = (dx_valid && dy_valid) ? cross(dx, dy) : 0.0;
+    if (dot(n, n) > 1e-10)
+    {
+      normal = normalize(n);
+      if (dot(normal, -view_dir) < 0.0) normal = -normal;
+    }
+    else
+    {
+      normal = -view_dir;
+    }
+  }
+
+  const float3 reflection_dir = reflect(view_dir, normal);
+  const float ndotv = dot(normal, -view_dir);
+  uint flags = 1u;  // bit 0: valid floor pixel
+  uint ssr_reject = 0xFFu;
+  float3 ssr_rgb = 0.0;
+  float ssr_weight = 0.0;
+  if (forward_ssr && refl_ssr.x != 0u && roughness < 0.85)
+  {
+    flags |= 2u;  // bit 1: ssr attempted
+    float3 screen_origin = float3(uv, depth);
+    const float3 view_position = WrvSsrScreenToView(screen_origin, projInv_g);
+    const float3 view_normal = normalize(mul(float4(normal, 0.0), view_g).xyz);
+    const float ssr_bias = max(0.02, 0.002 * abs(view_position.z));
+    const float3 biased_view = view_position + view_normal * ssr_bias;
+    float3 march_view_origin = view_position;
+    const float4 biased_clip = mul(float4(biased_view, 1.0), proj_g);
+    if (biased_clip.w > 1e-5)
+    {
+      const float3 biased_ndc = biased_clip.xyz / biased_clip.w;
+      const float3 biased_screen =
+          float3(biased_ndc.x * 0.5 + 0.5, 0.5 - biased_ndc.y * 0.5, biased_ndc.z);
+      if (all(biased_screen.xy >= 0.0) && all(biased_screen.xy <= 1.0))
+      {
+        march_view_origin = biased_view;
+        screen_origin = biased_screen;
+      }
+    }
+    const float3 view_direction = normalize(view_position);
+    const float3 view_reflection = reflect(view_direction, view_normal);
+    const float3 screen_direction = WrvSsrProjectDirection(march_view_origin, view_reflection, screen_origin, proj_g);
+    const uint2 full = uint2(full_w, full_h);
+    const uint max_intersections = clamp(refl_ssr_flags.x, 8u, 256u);
+    bool exhausted = false;
+    bool continued = false;
+    const float3 hit = WrvSsrMarch(g_hiz, screen_origin, screen_direction, true, full, 0u, max_intersections,
+                                   projInv_g, exhausted, continued);
+    const float footprint_half_angle = roughness > 0.0 ? WrvReflectionHalfAngle(roughness) : 0.0;
+    const WrvSsrHit trace = WrvSsrTraceHit(
+        g_hiz, g_mrt0, g_scene, g_depth, g_motion, g_point_sampler, g_linear_sampler, screen_origin, uv, hit,
+        screen_direction, full, full, projInv_g, viewProjInv_g, footprint_half_angle, exhausted, false,
+        float2(1.0, 1.0));
+    ssr_reject = trace.reject;
+    ssr_rgb = trace.radiance;
+    ssr_weight = WrvSsrHandoffWeight(uv, normal, view_dir, roughness, trace.confidence);
+    if (any(ssr_rgb > 0.0)) flags |= 4u;  // bit 2: ssr_rgb > 0
+  }
+
+  uint probe_res = 0xFFu;
+  uint fill_src = 0xFFu;
+  float3 probe_hit = 0.0;
+  float probe_distance = 0.0;
+  float probe_lod = 0.0;
+  if (ssr_weight < 0.99)
+  {
+    flags |= 8u;  // bit 3: probe ran
+    const WrvReflectionResult reflection =
+        WrvTraceReflection(position, normal, reflection_dir, roughness, camera, g_probe_front, g_probe_colour, g_sky,
+                           g_env_cube, g_linear_sampler, g_refl_world_cache);
+    probe_res = reflection.probe_result;
+    fill_src = reflection.fill_source;
+    if (reflection.probe_colour_weight > 0.0) flags |= 16u;  // bit 4: probe_colour_weight > 0
+    if (any(reflection.radiance > 0.0)) flags |= 32u;        // bit 5: probe_radiance > 0
+    const bool downward_miss = (reflection.probe_result == 1u && reflection_dir.y < -0.02);
+    const bool probe_hole = ((reflection.probe_result == 2u || downward_miss) && reflection.cache_weight <= 0.0
+                             && reflection.probe_colour_weight <= 0.0);
+    if (probe_hole) flags |= 64u;                            // bit 6: probe_hole
+
+    float3 dbg_hit = 0.0;
+    float dbg_dist = 0.0;
+    const uint dbg_res = WrvTraceProbe(position, normal, reflection_dir, g_probe_front, dbg_hit, dbg_dist);
+    probe_hit = dbg_hit;
+    probe_distance = dbg_dist;
+    if (dbg_res == 3u && wrv_probe_trace.w >= 0.5f)
+    {
+      const float half_angle = roughness > 0.0 ? WrvReflectionHalfAngle(roughness) : 0.0;
+      const float footprint_texels = 2.0 * tan(half_angle) * dbg_dist
+          / max(length(dbg_hit - wrv_probe_front_centre.xyz) * wrv_probe_trace.z, 1e-6);
+      uint colour_w = 0u, colour_h = 0u, colour_faces = 0u, colour_levels = 1u;
+      g_probe_colour.GetDimensions(0u, colour_w, colour_h, colour_faces, colour_levels);
+      probe_lod = clamp(log2(max(footprint_texels, 1.0)) * max(wrv_probe_params.w, 0.0), 0.0,
+                        min((float)max(colour_levels, 1u) - 1.0, 3.0));
+    }
+  }
+
+  g_diag_u[trace_p] = uint4(flags, ssr_reject, probe_res, fill_src);
+  g_diag_f0[trace_p] = float4(ssr_weight, position.y, probe_hit.y, probe_distance);
+  g_diag_f1[trace_p] = float4(reflection_dir.y, ndotv, probe_lod, roughness);
+}
+)hlsl";
+
+      WrvDiagInclude includer(wrv_shaders_dir_);
+      ComPtr<ID3DBlob> cs_blob, err_blob;
+      const HRESULT hr = D3DCompile(kWrvTraceDiagCsSource, sizeof(kWrvTraceDiagCsSource) - 1u,
+                                    "wrv_trace_diag.cs_5_0.hlsl", nullptr, &includer, "main", "cs_5_0",
+                                    D3DCOMPILE_OPTIMIZATION_LEVEL3, 0u, &cs_blob, &err_blob);
+      if (FAILED(hr)) {
+        std::cerr << std::format("D3DCompile failed for wrv_trace_diag: hr=0x{:08X}\n",
+                                 static_cast<uint32_t>(hr));
+        if (err_blob && err_blob->GetBufferPointer()) {
+          std::cerr << std::string_view(static_cast<const char*>(err_blob->GetBufferPointer()),
+                                        err_blob->GetBufferSize()) << "\n";
+        }
+      } else if (SUCCEEDED(device_->CreateComputeShader(cs_blob->GetBufferPointer(),
+                                                        cs_blob->GetBufferSize(), nullptr, &trace_diag_cs))) {
+        D3D11_TEXTURE2D_DESC du = u32_desc;
+        du.Format = DXGI_FORMAT_R32G32B32A32_UINT;
+        du.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+        D3D11_TEXTURE2D_DESC df = du;
+        df.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        D3D11_TEXTURE2D_DESC su = du;
+        su.BindFlags = 0u;
+        su.Usage = D3D11_USAGE_STAGING;
+        su.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        D3D11_TEXTURE2D_DESC sf = su;
+        sf.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        if (FAILED(device_->CreateTexture2D(&du, nullptr, &diag_u_tex)) ||
+            FAILED(device_->CreateUnorderedAccessView(diag_u_tex.Get(), nullptr, &diag_u_uav)) ||
+            FAILED(device_->CreateTexture2D(&df, nullptr, &diag_f0_tex)) ||
+            FAILED(device_->CreateUnorderedAccessView(diag_f0_tex.Get(), nullptr, &diag_f0_uav)) ||
+            FAILED(device_->CreateTexture2D(&df, nullptr, &diag_f1_tex)) ||
+            FAILED(device_->CreateUnorderedAccessView(diag_f1_tex.Get(), nullptr, &diag_f1_uav)) ||
+            FAILED(device_->CreateTexture2D(&su, nullptr, &diag_u_stage)) ||
+            FAILED(device_->CreateTexture2D(&sf, nullptr, &diag_f0_stage)) ||
+            FAILED(device_->CreateTexture2D(&sf, nullptr, &diag_f1_stage))) {
+          std::cerr << "Failed to create wrv_trace_diag textures.\n";
+          trace_diag_cs.Reset();
+        }
+      }
+    }
+
+    const float rough_scales[1] = {0.0f};
+    for (float rs : rough_scales) {
+      WrvPassCb pass_cb = {};
+      pass_cb.pass_flags[0] = 0u;
+      pass_cb.pass_flags[1] = 0u;  // glass
+      pass_cb.pass_flags[2] = 1u;  // SSR on
+      pass_cb.pass_flags[3] = 0u;  // full-res
+      pass_cb.ao_params[0] = 1.0f;
+      pass_cb.ao_params[1] = rs;
+      pass_cb.ao_params[2] = 0.0f;
+      pass_cb.ao_params[3] = 0.0f;
+      context_->UpdateSubresource(cb_pass_.Get(), 0u, nullptr, &pass_cb, 0u, 0u);
+
+      context_->CSSetShader(wrv_glass_trace_cs_.Get(), nullptr, 0u);
+      context_->CSSetShaderResources(0u, 19u, trace_srvs);
+      ID3D11UnorderedAccessView* raw_uav_arr[1] = {frr_raw_uav.Get()};
+      context_->CSSetUnorderedAccessViews(0u, 1u, raw_uav_arr, &init0);
+      context_->Dispatch((ww + 7u) / 8u, (wh + 7u) / 8u, 1u);
+      UnbindComputeUavs();
+      UnbindAllSrvs();
+      context_->Flush();
+      LogFrrStats(std::format("glass_frr_raw[ao_y={:.1f}]", rs).c_str(), frr_raw_tex.Get(), ww, wh);
+      if (rs == 0.0f) {
+        const fs::path raw_path = out_dir / "glass_frr_raw.png";
+        if (SaveTexture2DPng(device_.Get(), context_.Get(), frr_raw_tex.Get(), 0u, raw_path)) {
+          std::cout << "Saved " << raw_path.string() << "\n";
+        }
+      }
+
+      if (trace_diag_cs && (rs == 0.0f || rs == 0.2f)) {
+        context_->CSSetShader(trace_diag_cs.Get(), nullptr, 0u);
+        context_->CSSetShaderResources(0u, 19u, trace_srvs);
+        ID3D11UnorderedAccessView* diag_uavs[3] = {diag_u_uav.Get(), diag_f0_uav.Get(), diag_f1_uav.Get()};
+        const UINT diag_init[3] = {0u, 0u, 0u};
+        context_->CSSetUnorderedAccessViews(0u, 3u, diag_uavs, diag_init);
+        context_->Dispatch((ww + 7u) / 8u, (wh + 7u) / 8u, 1u);
+        UnbindComputeUavs();
+        UnbindAllSrvs();
+        context_->Flush();
+
+        context_->CopyResource(diag_u_stage.Get(), diag_u_tex.Get());
+        context_->CopyResource(diag_f0_stage.Get(), diag_f0_tex.Get());
+        context_->CopyResource(diag_f1_stage.Get(), diag_f1_tex.Get());
+        D3D11_MAPPED_SUBRESOURCE mu = {}, mf0 = {}, mf1 = {};
+        if (SUCCEEDED(context_->Map(diag_u_stage.Get(), 0u, D3D11_MAP_READ, 0u, &mu)) &&
+            SUCCEEDED(context_->Map(diag_f0_stage.Get(), 0u, D3D11_MAP_READ, 0u, &mf0)) &&
+            SUCCEEDED(context_->Map(diag_f1_stage.Get(), 0u, D3D11_MAP_READ, 0u, &mf1))) {
+          struct Stat {
+            double sum = 0.0;
+            float mn = std::numeric_limits<float>::infinity();
+            float mx = -std::numeric_limits<float>::infinity();
+            uint64_t n = 0u;
+            void Add(float v) {
+              if (!std::isfinite(v)) return;
+              sum += v;
+              if (v < mn) mn = v;
+              if (v > mx) mx = v;
+              ++n;
+            }
+          };
+          uint64_t valid_px = 0u;
+          uint64_t ssr_attempted = 0u;
+          uint64_t ssr_reject_hist[10] = {};
+          uint64_t ssr_reject_other = 0u;
+          uint64_t ssr_w_ge99 = 0u;
+          uint64_t ssr_w_mid = 0u;
+          uint64_t ssr_w_zero = 0u;
+          uint64_t ssr_ge99_rgb_gt0 = 0u;
+          uint64_t ssr_ge99_rgb_eq0 = 0u;
+
+          uint64_t probe_ran = 0u;
+          uint64_t probe_res_hist[4] = {};
+          uint64_t probe_res_other = 0u;
+          uint64_t probe_hole_cnt = 0u;
+          uint64_t exact_fill1 = 0u;
+          uint64_t exact_fill2 = 0u;
+          uint64_t exact_fill_other = 0u;
+          uint64_t exact_cw_gt0 = 0u;
+          uint64_t exact_rad_gt0 = 0u;
+          uint64_t exact_rad_eq0 = 0u;
+
+          Stat st_pos_y, st_hit_y, st_dist, st_rdir_y, st_ndotv, st_lod;
+          for (uint32_t y = 0u; y < wh; ++y) {
+            const uint32_t* ru = reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(mu.pData) + static_cast<size_t>(y) * mu.RowPitch);
+            const float* rf0 = reinterpret_cast<const float*>(
+                static_cast<const uint8_t*>(mf0.pData) + static_cast<size_t>(y) * mf0.RowPitch);
+            const float* rf1 = reinterpret_cast<const float*>(
+                static_cast<const uint8_t*>(mf1.pData) + static_cast<size_t>(y) * mf1.RowPitch);
+            for (uint32_t x = 0u; x < ww; ++x) {
+              const uint32_t flags = ru[x * 4u + 0u];
+              if ((flags & 1u) == 0u) continue;
+              ++valid_px;
+              const uint32_t rej = ru[x * 4u + 1u];
+              const uint32_t pres = ru[x * 4u + 2u];
+              const uint32_t fsrc = ru[x * 4u + 3u];
+              const float sw = rf0[x * 4u + 0u];
+              const float pos_y = rf0[x * 4u + 1u];
+              const float hit_y = rf0[x * 4u + 2u];
+              const float dist = rf0[x * 4u + 3u];
+              const float rdir_y = rf1[x * 4u + 0u];
+              const float ndotv = rf1[x * 4u + 1u];
+              const float plod = rf1[x * 4u + 2u];
+
+              if ((flags & 2u) != 0u) {
+                ++ssr_attempted;
+                if (rej < 10u) ++ssr_reject_hist[rej];
+                else ++ssr_reject_other;
+              }
+              if (sw >= 0.99f) {
+                ++ssr_w_ge99;
+                if ((flags & 4u) != 0u) ++ssr_ge99_rgb_gt0;
+                else ++ssr_ge99_rgb_eq0;
+              } else if (sw > 0.0f) {
+                ++ssr_w_mid;
+              } else {
+                ++ssr_w_zero;
+              }
+
+              if ((flags & 8u) != 0u) {
+                ++probe_ran;
+                if (pres < 4u) ++probe_res_hist[pres];
+                else ++probe_res_other;
+                if ((flags & 64u) != 0u) ++probe_hole_cnt;
+                if (pres == 3u) {
+                  if (fsrc == 1u) ++exact_fill1;
+                  else if (fsrc == 2u) ++exact_fill2;
+                  else ++exact_fill_other;
+                  if ((flags & 16u) != 0u) ++exact_cw_gt0;
+                  if ((flags & 32u) != 0u) ++exact_rad_gt0;
+                  else ++exact_rad_eq0;
+                }
+                st_pos_y.Add(pos_y);
+                st_hit_y.Add(hit_y);
+                st_dist.Add(dist);
+                st_rdir_y.Add(rdir_y);
+                st_ndotv.Add(ndotv);
+                st_lod.Add(plod);
+              }
+            }
+          }
+          context_->Unmap(diag_u_stage.Get(), 0u);
+          context_->Unmap(diag_f0_stage.Get(), 0u);
+          context_->Unmap(diag_f1_stage.Get(), 0u);
+
+          const auto pct = [&](uint64_t v, uint64_t denom) {
+            return denom > 0u ? (100.0 * static_cast<double>(v) / static_cast<double>(denom)) : 0.0;
+          };
+          std::cout << std::format("\n=== TRACE_DIAG [rs={:.1f}] valid_floor_pixels={} ===\n", rs, valid_px);
+          std::cout << std::format("  SSR attempted: {} ({:.2f}%)\n", ssr_attempted, pct(ssr_attempted, valid_px));
+          static const char* kRejNames[10] = {
+              "0=accepted", "1=offscreen", "2=self-hit", "3=sky", "4=backface",
+              "5=maxlength", "6=thick_conv", "7=thick_exhaust", "8=reproj_offscreen", "9=water_other"};
+          for (uint32_t i = 0u; i <= 8u; ++i) {
+            std::cout << std::format("    reject {}: {} ({:.2f}%)\n",
+                                     kRejNames[i], ssr_reject_hist[i], pct(ssr_reject_hist[i], ssr_attempted));
+          }
+          if (ssr_reject_other > 0u || ssr_reject_hist[9] > 0u) {
+            std::cout << std::format("    reject 9/other: {}\n", ssr_reject_hist[9] + ssr_reject_other);
+          }
+          std::cout << std::format("  SSR weight: >=0.99={} ({:.2f}%)  (0,0.99)={} ({:.2f}%)  ==0={} ({:.2f}%)\n",
+                                   ssr_w_ge99, pct(ssr_w_ge99, valid_px),
+                                   ssr_w_mid, pct(ssr_w_mid, valid_px),
+                                   ssr_w_zero, pct(ssr_w_zero, valid_px));
+          std::cout << std::format("  SSR weight>=0.99 rgb: >0={} ({:.2f}%)  ==0={} ({:.2f}%)\n",
+                                   ssr_ge99_rgb_gt0, pct(ssr_ge99_rgb_gt0, ssr_w_ge99),
+                                   ssr_ge99_rgb_eq0, pct(ssr_ge99_rgb_eq0, ssr_w_ge99));
+          std::cout << std::format("  Probe ran (ssr_weight<0.99): {} ({:.2f}%)  probe_hole={}\n",
+                                   probe_ran, pct(probe_ran, valid_px), probe_hole_cnt);
+          static const char* kProbeNames[4] = {"0=unavailable", "1=miss", "2=thick_hit", "3=exact_hit"};
+          for (uint32_t i = 0u; i < 4u; ++i) {
+            std::cout << std::format("    probe_result {}: {} ({:.2f}%)\n",
+                                     kProbeNames[i], probe_res_hist[i], pct(probe_res_hist[i], probe_ran));
+          }
+          if (probe_res_other > 0u) {
+            std::cout << std::format("    probe_result other: {}\n", probe_res_other);
+          }
+          const uint64_t exact_cnt = probe_res_hist[3];
+          std::cout << std::format("  For probe_result==3 (exact_hit={}):\n", exact_cnt);
+          std::cout << std::format("    fill_source==1 (colour cube): {} ({:.2f}%)\n",
+                                   exact_fill1, pct(exact_fill1, exact_cnt));
+          std::cout << std::format("    fill_source==2 (miss fallback): {} ({:.2f}%)\n",
+                                   exact_fill2, pct(exact_fill2, exact_cnt));
+          if (exact_fill_other > 0u) {
+            std::cout << std::format("    fill_source other: {}\n", exact_fill_other);
+          }
+          std::cout << std::format("    probe_colour_weight>0: {} ({:.2f}%)\n",
+                                   exact_cw_gt0, pct(exact_cw_gt0, exact_cnt));
+          std::cout << std::format("    probe_radiance>0: {} ({:.2f}%)  ==0: {} ({:.2f}%)\n",
+                                   exact_rad_gt0, pct(exact_rad_gt0, exact_cnt),
+                                   exact_rad_eq0, pct(exact_rad_eq0, exact_cnt));
+          auto print_stat = [](const char* name, const Stat& s) {
+            if (s.n == 0u) {
+              std::cout << std::format("    {}: n=0\n", name);
+              return;
+            }
+            std::cout << std::format("    {}: mean={:.5f} min={:.5f} max={:.5f} (n={})\n",
+                                     name, s.sum / static_cast<double>(s.n), s.mn, s.mx, s.n);
+          };
+          std::cout << "  Probe stats (all ssr_weight<0.99 pixels):\n";
+          print_stat("position.y", st_pos_y);
+          print_stat("probe_hit.y", st_hit_y);
+          print_stat("probe_distance", st_dist);
+          print_stat("reflection_dir.y", st_rdir_y);
+          print_stat("dot(normal,-view_dir)", st_ndotv);
+          print_stat("probe_lod", st_lod);
+        } else {
+          context_->Unmap(diag_u_stage.Get(), 0u);
+          context_->Unmap(diag_f0_stage.Get(), 0u);
+          context_->Unmap(diag_f1_stage.Get(), 0u);
+          std::cerr << "Failed to map wrv_trace_diag staging textures.\n";
+        }
+      }
+
+      // Step 3: Dispatch wrv_forward_filter.cs_5_0.hlsl.
+      context_->CSSetShader(wrv_glass_filter_cs_.Get(), nullptr, 0u);
+      ID3D11ShaderResourceView* filt_srvs[4] = {frr_raw_srv.Get(), lod_srv.Get(),
+                                                wrv_lighting_depth_srv_, wrv_lighting_mrt0_srv_};
+      context_->CSSetShaderResources(0u, 4u, filt_srvs);
+      ID3D11UnorderedAccessView* filt_uav_arr[1] = {frr_filt_uav.Get()};
+      context_->CSSetUnorderedAccessViews(0u, 1u, filt_uav_arr, &init0);
+      context_->Dispatch((ww + 7u) / 8u, (wh + 7u) / 8u, 1u);
+      UnbindComputeUavs();
+      UnbindAllSrvs();
+      context_->Flush();
+      LogFrrStats(std::format("glass_frr_filtered[ao_y={:.1f}]", rs).c_str(), frr_filt_tex.Get(), ww, wh);
+      if (rs == 0.0f) {
+        const fs::path filt_path = out_dir / "glass_frr_filtered.png";
+        if (SaveTexture2DPng(device_.Get(), context_.Get(), frr_filt_tex.Get(), 0u, filt_path)) {
+          std::cout << "Saved " << filt_path.string() << "\n";
+        }
+      }
+    }
+
+    // Step 4: Pass 1 replay with t49 = frr_filt_srv, t50 = lod_srv (rs = 0.0f since it ran last).
+    UnbindRenderTargets();
+    UnbindAllSrvs();
+    UnbindComputeUavs();
+    context_->ClearRenderTargetView(replay1_rtv.Get(), zero_f);
+    draw_glass_list(replay1_rtv.Get(), nullptr, frr_filt_srv.Get(), lod_srv.Get());
+    UnbindRenderTargets();
+    UnbindAllSrvs();
+    context_->Flush();
+
+    // Step 4b: Pass 1 replay with constant bright magenta (1, 0, 1, 1) in t49.
+    ComPtr<ID3D11Texture2D> mag_tex;
+    ComPtr<ID3D11ShaderResourceView> mag_srv;
+    ComPtr<ID3D11BlendState> opaque_bs;
+    {
+      D3D11_BLEND_DESC obd = {};
+      obd.RenderTarget[0].BlendEnable = FALSE;
+      obd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+      device_->CreateBlendState(&obd, &opaque_bs);
+    }
+    ComPtr<ID3D11Texture2D> r0_op_tex, r1_mag_op_tex;
+    ComPtr<ID3D11RenderTargetView> r0_op_rtv, r1_mag_op_rtv;
+    device_->CreateTexture2D(&tmp_desc, nullptr, &r0_op_tex);
+    device_->CreateRenderTargetView(r0_op_tex.Get(), nullptr, &r0_op_rtv);
+    device_->CreateTexture2D(&tmp_desc, nullptr, &r1_mag_op_tex);
+    device_->CreateRenderTargetView(r1_mag_op_tex.Get(), nullptr, &r1_mag_op_rtv);
+
+    auto draw_glass_list_opaque = [&](ID3D11RenderTargetView* target_rtv,
+                                      ID3D11ShaderResourceView* t49_srv, ID3D11ShaderResourceView* t50_srv) {
+      ID3D11RenderTargetView* rtvs_local[1] = {target_rtv};
+      context_->OMSetRenderTargets(1u, rtvs_local, glass_dsv);
+      context_->OMSetDepthStencilState(glass_ds, 0u);
+      context_->OMSetBlendState(opaque_bs.Get(), zero_f, 0xFFFFFFFFu);
+      for (const CmdDraw& gcmd : wrv_glass_draws_) {
+        context_->IASetPrimitiveTopology(static_cast<D3D11_PRIMITIVE_TOPOLOGY>(gcmd.topology));
+        context_->IASetInputLayout(GetOrCreateInputLayout(gcmd.input_layout_id, gcmd.vs_id));
+        if (gcmd.ib_dyn_size > 0u) {
+          ID3D11Buffer* ib = UploadDynamicSlice(&dyn_ib_, D3D11_BIND_INDEX_BUFFER, gcmd.ib_dyn_offset, gcmd.ib_dyn_size);
+          context_->IASetIndexBuffer(ib, static_cast<DXGI_FORMAT>(gcmd.ib_format), 0u);
+        } else if (gcmd.ib_resource_id != kInvalidId) {
+          context_->IASetIndexBuffer(GetBuffer(gcmd.ib_resource_id), static_cast<DXGI_FORMAT>(gcmd.ib_format), gcmd.ib_offset);
+        } else {
+          context_->IASetIndexBuffer(nullptr, DXGI_FORMAT_UNKNOWN, 0u);
+        }
+        const uint32_t vb_count = std::min(gcmd.vb_count, kMaxVbs);
+        std::array<ID3D11Buffer*, kMaxVbs> vbs = {};
+        std::array<UINT, kMaxVbs> strides = {};
+        std::array<UINT, kMaxVbs> offsets = {};
+        for (uint32_t i = 0u; i < vb_count; ++i) {
+          const VbBinding& vb = gcmd.vbs[i];
+          strides[i] = vb.stride;
+          if (vb.dyn_size > 0u) {
+            vbs[i] = UploadDynamicSlice(&dyn_vbs_[i], D3D11_BIND_VERTEX_BUFFER, vb.dyn_offset, vb.dyn_size);
+            offsets[i] = 0u;
+          } else {
+            vbs[i] = GetBuffer(vb.resource_id);
+            offsets[i] = vb.offset;
+          }
+        }
+        context_->IASetVertexBuffers(0u, kMaxVbs, vbs.data(), strides.data(), offsets.data());
+        auto bind_vs = shaders_.find(static_cast<uint32_t>(gcmd.vs_id));
+        context_->VSSetShader((bind_vs != shaders_.end()) ? bind_vs->second.vs.Get() : nullptr, nullptr, 0u);
+        auto bind_ps = shaders_.find(static_cast<uint32_t>(gcmd.ps_id));
+        context_->PSSetShader((bind_ps != shaders_.end()) ? bind_ps->second.ps.Get() : nullptr, nullptr, 0u);
+        context_->GSSetShader(nullptr, nullptr, 0u);
+        ID3D11RasterizerState* rs = nullptr;
+        if (auto it = rs_states_.find(static_cast<uint32_t>(gcmd.rs_state_id)); it != rs_states_.end()) rs = it->second.Get();
+        context_->RSSetState(rs);
+        const uint32_t vp_count = std::min(gcmd.viewport_count, kMaxViewports);
+        context_->RSSetViewports(vp_count, (vp_count > 0u) ? gcmd.viewports : nullptr);
+        const uint32_t sc_count = std::min(gcmd.scissor_count, kMaxScissors);
+        context_->RSSetScissorRects(sc_count, (sc_count > 0u) ? gcmd.scissors : nullptr);
+        BindConstantBuffers(ShaderStage::VS, gcmd.vs_cbs);
+        BindConstantBuffers(ShaderStage::PS, gcmd.ps_cbs);
+        std::array<ID3D11ShaderResourceView*, kMaxSrvs> vs_srvs = {};
+        std::array<ID3D11ShaderResourceView*, kMaxSrvs> ps_srvs = {};
+        std::array<ID3D11SamplerState*, kMaxSamplers> vs_samps = {};
+        std::array<ID3D11SamplerState*, kMaxSamplers> ps_samps = {};
+        for (uint32_t i = 0u; i < kMaxSrvs; ++i) { vs_srvs[i] = GetSrv(gcmd.vs_srvs[i]); ps_srvs[i] = GetSrv(gcmd.ps_srvs[i]); }
+        for (uint32_t i = 0u; i < kMaxSamplers; ++i) { vs_samps[i] = GetSampler(gcmd.vs_samplers[i]); ps_samps[i] = GetSampler(gcmd.ps_samplers[i]); }
+        context_->VSSetShaderResources(0u, kMaxSrvs, vs_srvs.data());
+        context_->PSSetShaderResources(0u, kMaxSrvs, ps_srvs.data());
+        if constexpr (kMaxSrvs <= 20u) {
+          ID3D11ShaderResourceView* t20_srv = default_t20_3d_srv_.Get();
+          context_->PSSetShaderResources(20u, 1u, &t20_srv);
+        }
+        if constexpr (kMaxSrvs <= 26u) {
+          ID3D11ShaderResourceView* t26_srv = default_t26_3d_srv_.Get();
+          context_->PSSetShaderResources(26u, 1u, &t26_srv);
+        }
+        ID3D11ShaderResourceView* frr_pair[2] = {t49_srv, t50_srv};
+        context_->PSSetShaderResources(49u, 2u, frr_pair);
+        context_->VSSetSamplers(0u, kMaxSamplers, vs_samps.data());
+        context_->PSSetSamplers(0u, kMaxSamplers, ps_samps.data());
+        switch (static_cast<DrawKind>(gcmd.draw_kind)) {
+          case DrawKind::Draw: context_->Draw(gcmd.count, gcmd.first); break;
+          case DrawKind::DrawIndexed: context_->DrawIndexed(gcmd.count, gcmd.first, gcmd.vertex_offset); break;
+          case DrawKind::DrawInstanced: context_->DrawInstanced(gcmd.count, gcmd.instance_count, gcmd.first, gcmd.first_instance); break;
+          case DrawKind::DrawIndexedInstanced: context_->DrawIndexedInstanced(gcmd.count, gcmd.instance_count, gcmd.first, gcmd.vertex_offset, gcmd.first_instance); break;
+        }
+      }
+    };
+
+    context_->ClearRenderTargetView(r0_op_rtv.Get(), zero_f);
+    draw_glass_list_opaque(r0_op_rtv.Get(), nullptr, nullptr);
+    UnbindRenderTargets(); UnbindAllSrvs(); context_->Flush();
+
+    {
+      D3D11_TEXTURE2D_DESC md = frr_desc;
+      md.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      md.Usage = D3D11_USAGE_IMMUTABLE;
+      std::vector<uint16_t> mag_data(static_cast<size_t>(ww) * wh * 4u);
+      for (size_t i = 0u; i < static_cast<size_t>(ww) * wh; ++i) {
+        mag_data[i * 4u + 0u] = 0x3C00u;  // 1.0
+        mag_data[i * 4u + 1u] = 0x0000u;  // 0.0
+        mag_data[i * 4u + 2u] = 0x3C00u;  // 1.0
+        mag_data[i * 4u + 3u] = 0x3C00u;  // 1.0
+      }
+      D3D11_SUBRESOURCE_DATA init = {mag_data.data(), ww * 8u, 0u};
+      if (SUCCEEDED(device_->CreateTexture2D(&md, &init, &mag_tex)) &&
+          SUCCEEDED(device_->CreateShaderResourceView(mag_tex.Get(), nullptr, &mag_srv))) {
+        context_->ClearRenderTargetView(replay1_mag_rtv.Get(), zero_f);
+        draw_glass_list(replay1_mag_rtv.Get(), nullptr, mag_srv.Get(), lod_srv.Get());
+        UnbindRenderTargets(); UnbindAllSrvs(); context_->Flush();
+
+        context_->ClearRenderTargetView(r1_mag_op_rtv.Get(), zero_f);
+        draw_glass_list_opaque(r1_mag_op_rtv.Get(), mag_srv.Get(), lod_srv.Get());
+        UnbindRenderTargets(); UnbindAllSrvs(); context_->Flush();
+      }
+    }
+
+    // Read back replay0, replay1, replay1_mag and compute exact stats + PNGs.
+    auto read_rgba16f = [&](ID3D11Texture2D* tex, std::vector<float>* out) -> bool {
+      D3D11_TEXTURE2D_DESC sd = {};
+      sd.Width = ww;
+      sd.Height = wh;
+      sd.MipLevels = 1u;
+      sd.ArraySize = 1u;
+      sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      sd.SampleDesc.Count = 1u;
+      sd.Usage = D3D11_USAGE_STAGING;
+      sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ComPtr<ID3D11Texture2D> st;
+      if (FAILED(device_->CreateTexture2D(&sd, nullptr, &st))) return false;
+      context_->CopyResource(st.Get(), tex);
+      D3D11_MAPPED_SUBRESOURCE m = {};
+      if (FAILED(context_->Map(st.Get(), 0u, D3D11_MAP_READ, 0u, &m))) return false;
+      out->resize(static_cast<size_t>(ww) * wh * 4u);
+      for (uint32_t y = 0u; y < wh; ++y) {
+        const uint16_t* srow = reinterpret_cast<const uint16_t*>(
+            static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch);
+        float* drow = out->data() + static_cast<size_t>(y) * ww * 4u;
+        for (uint32_t x = 0u; x < ww * 4u; ++x) {
+          drow[x] = HalfToFloat(srow[x]);
+        }
+      }
+      context_->Unmap(st.Get(), 0u);
+      return true;
+    };
+    auto log_buf_stats = [&](const char* name, const std::vector<float>& buf) {
+      uint64_t nz = 0u, nz_a = 0u;
+      double sr = 0.0, sg = 0.0, sb = 0.0, sa = 0.0;
+      float mr = 0.0f, mg = 0.0f, mb = 0.0f, ma = 0.0f;
+      for (size_t i = 0u; i < static_cast<size_t>(ww) * wh; ++i) {
+        const float r = buf[i * 4u + 0u], g = buf[i * 4u + 1u], b = buf[i * 4u + 2u], a = buf[i * 4u + 3u];
+        if (r != 0.0f || g != 0.0f || b != 0.0f) {
+          ++nz;
+          sr += r; sg += g; sb += b;
+          mr = std::max(mr, r); mg = std::max(mg, g); mb = std::max(mb, b);
+        }
+        if (a != 0.0f) {
+          ++nz_a;
+          sa += a;
+          ma = std::max(ma, a);
+        }
+      }
+      const double inv = nz > 0u ? (1.0 / static_cast<double>(nz)) : 0.0;
+      const double inv_a = nz_a > 0u ? (1.0 / static_cast<double>(nz_a)) : 0.0;
+      std::cout << std::format(
+          "{}: nz_rgb={} mean_rgb=({:.5f},{:.5f},{:.5f}) max_rgb=({:.5f},{:.5f},{:.5f}) nz_a={} mean_a={:.5f} max_a={:.5f}\n",
+          name, nz, sr * inv, sg * inv, sb * inv, mr, mg, mb, nz_a, sa * inv_a, ma);
+    };
+    auto log_delta_stats = [&](const char* name, const std::vector<float>& a, const std::vector<float>& b,
+                               bool save_png, const fs::path& png_path) {
+      uint64_t gt_1e4 = 0u;
+      double sr = 0.0, sg = 0.0, sb = 0.0;
+      float mr = 0.0f, mg = 0.0f, mb = 0.0f;
+      std::vector<uint8_t> bgra(static_cast<size_t>(ww) * wh * 4u, 0u);
+      for (size_t i = 0u; i < static_cast<size_t>(ww) * wh; ++i) {
+        const float dr = std::abs(b[i * 4u + 0u] - a[i * 4u + 0u]);
+        const float dg = std::abs(b[i * 4u + 1u] - a[i * 4u + 1u]);
+        const float db = std::abs(b[i * 4u + 2u] - a[i * 4u + 2u]);
+        if (dr > 1e-4f || dg > 1e-4f || db > 1e-4f) ++gt_1e4;
+        sr += dr; sg += dg; sb += db;
+        mr = std::max(mr, dr); mg = std::max(mg, dg); mb = std::max(mb, db);
+        if (save_png) {
+          bgra[i * 4u + 0u] = ClampUnorm8(db * 4.0f);
+          bgra[i * 4u + 1u] = ClampUnorm8(dg * 4.0f);
+          bgra[i * 4u + 2u] = ClampUnorm8(dr * 4.0f);
+          bgra[i * 4u + 3u] = 255u;
+        }
+      }
+      const double inv = (ww * wh) > 0u ? (1.0 / static_cast<double>(ww * wh)) : 0.0;
+      std::cout << std::format(
+          "{}: delta>1e-4={} mean_abs_rgb=({:.6f},{:.6f},{:.6f}) max_abs_rgb=({:.5f},{:.5f},{:.5f})\n",
+          name, gt_1e4, sr * inv, sg * inv, sb * inv, mr, mg, mb);
+      if (save_png && SavePngBgra8(png_path, ww, wh, bgra)) {
+        std::cout << "Saved " << png_path.string() << "\n";
+      }
+    };
+
+    std::vector<float> r0_buf, r1_buf, frr_filt_buf, r1_mag_buf;
+    if (read_rgba16f(replay_tmp_tex.Get(), &r0_buf) &&
+        read_rgba16f(replay1_tex.Get(), &r1_buf) &&
+        read_rgba16f(frr_filt_tex.Get(), &frr_filt_buf)) {
+      log_buf_stats("glass_replay0", r0_buf);
+      log_buf_stats("glass_replay1", r1_buf);
+      const size_t px_count = static_cast<size_t>(ww) * wh;
+      std::vector<float> delta_buf(px_count * 4u, 0.0f);
+      uint64_t nz_rgb = 0u, gt_1e4 = 0u;
+      double sr = 0.0, sg = 0.0, sb = 0.0;
+      float mr = 0.0f, mg = 0.0f, mb = 0.0f;
+      std::vector<uint8_t> delta_bgra(px_count * 4u, 0u);
+      for (size_t i = 0u; i < px_count; ++i) {
+        if (frr_filt_buf[i * 4u + 3u] > 0.0f) {
+          const float dr = r1_buf[i * 4u + 0u] - r0_buf[i * 4u + 0u];
+          const float dg = r1_buf[i * 4u + 1u] - r0_buf[i * 4u + 1u];
+          const float db = r1_buf[i * 4u + 2u] - r0_buf[i * 4u + 2u];
+          delta_buf[i * 4u + 0u] = dr;
+          delta_buf[i * 4u + 1u] = dg;
+          delta_buf[i * 4u + 2u] = db;
+          delta_buf[i * 4u + 3u] = 1.0f;
+          if (dr != 0.0f || dg != 0.0f || db != 0.0f) {
+            ++nz_rgb;
+            sr += dr; sg += dg; sb += db;
+            mr = std::max(mr, std::abs(dr));
+            mg = std::max(mg, std::abs(dg));
+            mb = std::max(mb, std::abs(db));
+          }
+          if (std::abs(dr) > 1e-4f || std::abs(dg) > 1e-4f || std::abs(db) > 1e-4f) {
+            ++gt_1e4;
+          }
+          delta_bgra[i * 4u + 0u] = ClampUnorm8(std::abs(db) * 4.0f);
+          delta_bgra[i * 4u + 1u] = ClampUnorm8(std::abs(dg) * 4.0f);
+          delta_bgra[i * 4u + 2u] = ClampUnorm8(std::abs(dr) * 4.0f);
+          delta_bgra[i * 4u + 3u] = 255u;
+        } else {
+          delta_bgra[i * 4u + 3u] = 255u;
+        }
+      }
+      const double inv_nz = nz_rgb > 0u ? (1.0 / static_cast<double>(nz_rgb)) : 0.0;
+      std::cout << std::format(
+          "glass_delta: nz_rgb={} delta>1e-4={} mean_rgb=({:.5f},{:.5f},{:.5f}) max_rgb=({:.5f},{:.5f},{:.5f})\n",
+          nz_rgb, gt_1e4, sr * inv_nz, sg * inv_nz, sb * inv_nz, mr, mg, mb);
+      const fs::path delta_path = out_dir / "glass_delta.png";
+      if (SavePngBgra8(delta_path, ww, wh, delta_bgra)) {
+        std::cout << "Saved " << delta_path.string() << "\n";
+      }
+      SaveTexture2DPng(device_.Get(), context_.Get(), replay_tmp_tex.Get(), 0u, out_dir / "glass_replay0.png");
+      SaveTexture2DPng(device_.Get(), context_.Get(), replay1_tex.Get(), 0u, out_dir / "glass_replay1.png");
+
+      // Additive composite of delta into res=225 (wrv_glass_rtv0_res_id_) before draw 356.
+      if (auto it = resources_.find(static_cast<uint32_t>(wrv_glass_rtv0_res_id_));
+          it != resources_.end() && it->second.tex2d) {
+        D3D11_TEXTURE2D_DESC lit_desc = {};
+        it->second.tex2d->GetDesc(&lit_desc);
+        if (lit_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+          std::vector<float> scene_buf;
+          if (read_rgba16f(it->second.tex2d.Get(), &scene_buf)) {
+            std::vector<uint16_t> comp_half(px_count * 4u, 0u);
+            for (size_t i = 0u; i < px_count; ++i) {
+              const float r = scene_buf[i * 4u + 0u] + delta_buf[i * 4u + 0u];
+              const float g = scene_buf[i * 4u + 1u] + delta_buf[i * 4u + 1u];
+              const float b = scene_buf[i * 4u + 2u] + delta_buf[i * 4u + 2u];
+              const float a = scene_buf[i * 4u + 3u];
+              comp_half[i * 4u + 0u] = FloatToHalf(r);
+              comp_half[i * 4u + 1u] = FloatToHalf(g);
+              comp_half[i * 4u + 2u] = FloatToHalf(b);
+              comp_half[i * 4u + 3u] = FloatToHalf(a);
+            }
+            D3D11_TEXTURE2D_DESC cd = lit_desc;
+            cd.Width = ww;
+            cd.Height = wh;
+            cd.MipLevels = 1u;
+            cd.ArraySize = 1u;
+            cd.SampleDesc.Count = 1u;
+            cd.SampleDesc.Quality = 0u;
+            cd.Usage = D3D11_USAGE_DEFAULT;
+            cd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            cd.CPUAccessFlags = 0u;
+            cd.MiscFlags = 0u;
+            D3D11_SUBRESOURCE_DATA init = {comp_half.data(), ww * 8u, 0u};
+            ComPtr<ID3D11Texture2D> comp_tex;
+            if (SUCCEEDED(device_->CreateTexture2D(&cd, &init, &comp_tex))) {
+              D3D11_BOX box = {0u, 0u, 0u, std::min(ww, lit_desc.Width), std::min(wh, lit_desc.Height), 1u};
+              context_->CopySubresourceRegion(it->second.tex2d.Get(), 0u, 0u, 0u, 0u, comp_tex.Get(), 0u, &box);
+              std::cout << std::format("Composited additive glass_delta into res={} ({}x{}).\n",
+                                       wrv_glass_rtv0_res_id_, lit_desc.Width, lit_desc.Height);
+            }
+          }
+        } else {
+          std::cout << std::format("Skipped additive composite into res={}: unsupported fmt={}.\n",
+                                   wrv_glass_rtv0_res_id_, static_cast<uint32_t>(lit_desc.Format));
+        }
+      }
+    }
+    if (mag_srv && read_rgba16f(replay1_mag_tex.Get(), &r1_mag_buf)) {
+      log_buf_stats("glass_replay1_magenta", r1_mag_buf);
+      log_delta_stats("glass_delta_magenta(mag-r0)", r0_buf, r1_mag_buf, true, out_dir / "glass_delta_magenta.png");
+      SaveTexture2DPng(device_.Get(), context_.Get(), replay1_mag_tex.Get(), 0u, out_dir / "glass_replay1_magenta.png");
+    }
+    std::vector<float> r0_op_buf, r1_mag_op_buf;
+    if (read_rgba16f(r0_op_tex.Get(), &r0_op_buf)) {
+      log_buf_stats("glass_replay0_opaque", r0_op_buf);
+    }
+    if (mag_srv && read_rgba16f(r1_mag_op_tex.Get(), &r1_mag_op_buf)) {
+      log_buf_stats("glass_replay1_magenta_opaque", r1_mag_op_buf);
+      log_delta_stats("glass_delta_magenta_opaque(mag-r0)", r0_op_buf, r1_mag_op_buf, true,
+                      out_dir / "glass_delta_magenta_opaque.png");
+    }
+  }
+
   void SaveProbePanoramas(const fs::path& out_dir) {
     UnbindRenderTargets();
     UnbindAllSrvs();
@@ -2925,13 +4993,19 @@ class FrameReplayer {
   ComPtr<ID3D11DeviceContext1> context1_;
 
   bool wrv_enabled_ = false;
+  bool wrv_forward_glass_enabled_ = false;
   bool wrv_has_lighting_ = false;
   bool wrv_has_water_ = false;
   bool wrv_probe_cleared_ = false;
   bool wrv_colour_done_ = false;
   bool wrv_water_done_ = false;
+  bool wrv_glass_done_ = false;
   uint32_t wrv_lighting_draw_index_ = 0u;
+  uint32_t wrv_lighting_w_ = 1505u;
+  uint32_t wrv_lighting_h_ = 847u;
   uint32_t wrv_water_draw_index_ = 0u;
+  int32_t wrv_glass_rtv0_res_id_ = kInvalidId;
+  std::vector<CmdDraw> wrv_glass_draws_;
   uint32_t wrv_depth_inverted_ = 1u;
   uint32_t wrv_probe_draws_ = 0u;
   uint32_t wrv_skipped_billboards_ = 0u;
@@ -2947,6 +5021,11 @@ class FrameReplayer {
   ComPtr<ID3D11ComputeShader> wrv_probe_col_cs_;
   ComPtr<ID3D11ComputeShader> wrv_probe_mips_cs_;
   ComPtr<ID3D11ComputeShader> wrv_water_cs_;
+  fs::path wrv_shaders_dir_;
+  ComPtr<ID3D11ComputeShader> wrv_glass_trace_cs_;
+  ComPtr<ID3D11ComputeShader> wrv_glass_filter_cs_;
+  ComPtr<ID3D11DepthStencilState> wrv_glass_ds_ge_;
+  ComPtr<ID3D11DepthStencilState> wrv_glass_ds_le_;
   ComPtr<ID3D11Texture2D> probe_depth_u32_;
   ComPtr<ID3D11ShaderResourceView> probe_depth_u32_srv_;
   ComPtr<ID3D11UnorderedAccessView> probe_depth_u32_uav_;
@@ -2966,6 +5045,10 @@ class FrameReplayer {
   ComPtr<ID3D11BlendState> wrv_bs_;
   ComPtr<ID3D11SamplerState> wrv_linear_samp_;
   ComPtr<ID3D11SamplerState> wrv_point_samp_;
+  ComPtr<ID3D11Texture3D> default_t20_3d_tex_;
+  ComPtr<ID3D11ShaderResourceView> default_t20_3d_srv_;
+  ComPtr<ID3D11Texture3D> default_t26_3d_tex_;
+  ComPtr<ID3D11ShaderResourceView> default_t26_3d_srv_;
 
   std::unordered_map<uint32_t, ShaderEntry> shaders_;
   std::unordered_map<uint32_t, std::vector<InputElementRecord>> input_layout_descs_;

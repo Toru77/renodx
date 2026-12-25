@@ -157,6 +157,13 @@ struct WrvForwardState {
   ID3D11RasterizerState* fullscreen_raster = nullptr;
   ID3D11VertexShader* delta_vs = nullptr;
   ID3D11PixelShader* delta_ps = nullptr;
+  const char* glass_flush_source = "none";
+  uint32_t glass_flush_ps = 0u;
+  float glass_diag_r0_luma = -1.f;
+  float glass_diag_r1_luma = -1.f;
+  float glass_diag_frr_luma = -1.f;
+  float glass_diag_delta_max = -1.f;
+  ID3D11Texture2D* diag_staging = nullptr;
 };
 
 inline WrvForwardState g_forward;
@@ -268,6 +275,7 @@ inline void ReleaseForwardResources() {
   ReleaseForwardRef(&g_forward.fullscreen_raster);
   ReleaseForwardRef(&g_forward.delta_vs);
   ReleaseForwardRef(&g_forward.delta_ps);
+  ReleaseForwardRef(&g_forward.diag_staging);
   g_forward.width = 0u;
   g_forward.height = 0u;
   g_forward.bytes = 0u;
@@ -279,6 +287,12 @@ inline void ReleaseForwardResources() {
   g_forward.rtv0_matches_lighting_t0 = false;
   g_forward.dyn_vox_draws = 0u;
   g_forward.tier2_albedo_hits = 0u;
+  g_forward.glass_flush_source = "none";
+  g_forward.glass_flush_ps = 0u;
+  g_forward.glass_diag_r0_luma = -1.f;
+  g_forward.glass_diag_r1_luma = -1.f;
+  g_forward.glass_diag_frr_luma = -1.f;
+  g_forward.glass_diag_delta_max = -1.f;
   g_forward.lod_transparent_clear_frame = std::numeric_limits<uint64_t>::max();
   g_forward.lod_opaque_clear_frame = std::numeric_limits<uint64_t>::max();
   g_forward.frr_glass_frame = std::numeric_limits<uint64_t>::max();
@@ -516,6 +530,8 @@ struct WrvForwardDrawCallback {
       g_forward.tier2_albedo_hits = 0u;
       g_forward.reason = "none";
       g_forward.glass_reason = "none";
+      g_forward.glass_flush_source = "none";
+      g_forward.glass_flush_ps = 0u;
       g_forward.stats_frame = frame;
     }
     Microsoft::WRL::ComPtr<ID3D11BlendState> blend;
@@ -1102,6 +1118,111 @@ inline void RunForwardReplayResolvePass(ID3D11DeviceContext* ctx, bool is_glass,
                                                      g_forward.replay_targets[1].srv, frr_target->srv};
   ctx->PSSetShaderResources(0u, 3u, delta_views);
   ctx->Draw(3u, 0u);
+
+  if (is_glass && (frame % 30u == 0u) && g_forward.replay_targets[0].texture != nullptr
+      && g_forward.replay_targets[1].texture != nullptr && frr_target->texture != nullptr) {
+    if (g_forward.diag_staging == nullptr) {
+      ComPtr<ID3D11Device> device;
+      ctx->GetDevice(device.GetAddressOf());
+      if (device) {
+        const D3D11_TEXTURE2D_DESC staging_desc = {
+            .Width = 16u,
+            .Height = 16u,
+            .MipLevels = 1u,
+            .ArraySize = 1u,
+            .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+            .SampleDesc = {.Count = 1u, .Quality = 0u},
+            .Usage = D3D11_USAGE_STAGING,
+            .BindFlags = 0u,
+            .CPUAccessFlags = D3D11_CPU_ACCESS_READ,
+            .MiscFlags = 0u,
+        };
+        device->CreateTexture2D(&staging_desc, nullptr, &g_forward.diag_staging);
+      }
+    }
+    if (g_forward.diag_staging != nullptr) {
+      const auto half_to_float = [](uint16_t bits) -> float {
+        const uint32_t sign = (static_cast<uint32_t>(bits) & 0x8000u) << 16u;
+        const uint32_t exp = (static_cast<uint32_t>(bits) >> 10u) & 0x1Fu;
+        const uint32_t mant = static_cast<uint32_t>(bits) & 0x03FFu;
+        uint32_t out_bits = 0u;
+        if (exp == 0u) {
+          if (mant == 0u) {
+            out_bits = sign;
+          } else {
+            uint32_t e = 127u - 14u;
+            uint32_t m = mant;
+            while ((m & 0x0400u) == 0u) {
+              m <<= 1u;
+              --e;
+            }
+            out_bits = sign | (e << 23u) | ((m & 0x03FFu) << 13u);
+          }
+        } else if (exp == 31u) {
+          out_bits = sign | 0x7F800000u | (mant << 13u);
+        } else {
+          out_bits = sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
+        }
+        float value = 0.f;
+        std::memcpy(&value, &out_bits, sizeof(value));
+        return value;
+      };
+      const auto sample_box = [&](ID3D11Texture2D* tex, std::array<float, 16u * 16u * 3u>* out_rgb,
+                                  float* out_luma) -> bool {
+        D3D11_TEXTURE2D_DESC desc = {};
+        tex->GetDesc(&desc);
+        if (desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || desc.Width < 16u || desc.Height < 16u) return false;
+        const UINT max_x = desc.Width - 16u;
+        const UINT max_y = desc.Height - 16u;
+        const UINT box_x = std::min(desc.Width > 16u ? (desc.Width / 2u - 8u) : 0u, max_x);
+        const UINT box_y = std::min(desc.Height > 16u ? ((desc.Height * 3u) / 4u - 8u) : 0u, max_y);
+        const D3D11_BOX box = {box_x, box_y, 0u, box_x + 16u, box_y + 16u, 1u};
+        ctx->CopySubresourceRegion(g_forward.diag_staging, 0u, 0u, 0u, 0u, tex, 0u, &box);
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (FAILED(ctx->Map(g_forward.diag_staging, 0u, D3D11_MAP_READ, 0u, &mapped))) return false;
+        const auto* base = static_cast<const uint8_t*>(mapped.pData);
+        double luma_sum = 0.0;
+        for (UINT y = 0u; y < 16u; ++y) {
+          const auto* row = reinterpret_cast<const uint16_t*>(base + static_cast<size_t>(y) * mapped.RowPitch);
+          for (UINT x = 0u; x < 16u; ++x) {
+            const float r = half_to_float(row[x * 4u + 0u]);
+            const float g = half_to_float(row[x * 4u + 1u]);
+            const float b = half_to_float(row[x * 4u + 2u]);
+            const size_t idx = (static_cast<size_t>(y) * 16u + x) * 3u;
+            (*out_rgb)[idx + 0u] = r;
+            (*out_rgb)[idx + 1u] = g;
+            (*out_rgb)[idx + 2u] = b;
+            luma_sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          }
+        }
+        ctx->Unmap(g_forward.diag_staging, 0u);
+        *out_luma = static_cast<float>(luma_sum / 256.0);
+        return true;
+      };
+      std::array<float, 16u * 16u * 3u> r0_rgb = {};
+      std::array<float, 16u * 16u * 3u> r1_rgb = {};
+      std::array<float, 16u * 16u * 3u> frr_rgb = {};
+      float r0_luma = -1.f;
+      float r1_luma = -1.f;
+      float frr_luma = -1.f;
+      const bool ok_r0 = sample_box(g_forward.replay_targets[0].texture, &r0_rgb, &r0_luma);
+      const bool ok_r1 = sample_box(g_forward.replay_targets[1].texture, &r1_rgb, &r1_luma);
+      const bool ok_frr = sample_box(frr_target->texture, &frr_rgb, &frr_luma);
+      g_forward.glass_diag_r0_luma = r0_luma;
+      g_forward.glass_diag_r1_luma = r1_luma;
+      g_forward.glass_diag_frr_luma = frr_luma;
+      if (ok_r0 && ok_r1) {
+        float dmax = 0.f;
+        for (size_t i = 0u; i < r0_rgb.size(); ++i) {
+          dmax = std::max(dmax, std::fabs(r1_rgb[i] - r0_rgb[i]));
+        }
+        g_forward.glass_diag_delta_max = dmax;
+      } else {
+        g_forward.glass_diag_delta_max = -1.f;
+      }
+      (void)ok_frr;
+    }
+  }
 
   ctx->ClearState();
   g_forward.context1->SwapDeviceContextState(previous.Get(), nullptr);

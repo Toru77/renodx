@@ -1131,6 +1131,12 @@ struct WrvRuntimeStats {
   uint32_t forward_total = 0u;
   std::string forward_reason = "none";
   std::string forward_glass_reason = "none";
+  const char* forward_glass_flush_source = "none";
+  uint32_t forward_glass_flush_ps = 0u;
+  float forward_glass_diag_r0_luma = -1.f;
+  float forward_glass_diag_r1_luma = -1.f;
+  float forward_glass_diag_frr_luma = -1.f;
+  float forward_glass_diag_delta_max = -1.f;
   uint32_t forward_create_calls = 0u;
   // M2.5: the WRV IS-FAST toggles and whether the shared noise volume was bound this frame.
   bool ao_isfast = false;
@@ -1309,6 +1315,12 @@ struct WrvM0Census {
   uint32_t wrv_forward_total = 0u;
   std::string wrv_forward_reason = "none";
   std::string wrv_forward_glass_reason = "none";
+  const char* wrv_forward_glass_flush_source = "none";
+  uint32_t wrv_forward_glass_flush_ps = 0u;
+  float wrv_forward_glass_diag_r0_luma = -1.f;
+  float wrv_forward_glass_diag_r1_luma = -1.f;
+  float wrv_forward_glass_diag_frr_luma = -1.f;
+  float wrv_forward_glass_diag_delta_max = -1.f;
   uint32_t wrv_forward_create_calls = 0u;
   // M2.6 foliage caster learning, published once per present.
   uint32_t wrv_foliage_pairs = 0u;

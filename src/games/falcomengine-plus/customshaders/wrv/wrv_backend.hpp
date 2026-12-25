@@ -7034,6 +7034,8 @@ inline void RunLightingPasses(reshade::api::command_list* cmd_list, ID3D11Device
   // M4.2h: flush pre-lighting glass (Sora 1st) before the lighting draw reads t0; resetting glass_replay_frame still
   // lets post-lighting glass (Kai) run at OnSceneColourCapture.
   if (WrvForwardGlassOn() && g_forward.glass_draw_count > 0u) {
+    g_forward.glass_flush_source = "lighting";
+    g_forward.glass_flush_ps = 0u;
     RunForwardGlassReflections(context);
     g_forward.glass_replay_frame = std::numeric_limits<uint64_t>::max();
   }
@@ -7822,6 +7824,8 @@ inline void OnSceneColourCapture(reshade::api::command_list* cmd_list, bool scen
   WrvBackendState& state = g_backend;
   ID3D11DeviceContext* context = cmd_list != nullptr ? GetImmediateContext(cmd_list) : nullptr;
   if (scene_accepted && context != nullptr && WrvForwardGlassOn() && g_forward.glass_draw_count > 0u) {
+    g_forward.glass_flush_source = "scene";
+    g_forward.glass_flush_ps = 0u;
     RunForwardGlassReflections(context);
   }
   if (DesiredTier() == 0u || !ReflectionsActive() || g_refl_ssr < 0.5f) return;
@@ -8183,7 +8187,7 @@ inline void OnSkyCapture(reshade::api::command_list* cmd_list, reshade::api::res
   state.sky_skip_reason = "captured";
 }
 
-inline void FlushPendingForwardGlassIfRead(ID3D11DeviceContext* context) {
+inline void FlushPendingForwardGlassIfRead(reshade::api::command_list* cmd_list, ID3D11DeviceContext* context) {
   if (context == nullptr || g_forward.glass_draw_count == 0u || g_forward.glass_rtv0_resource == nullptr
       || !WrvForwardGlassOn()) {
     return;
@@ -8199,6 +8203,12 @@ inline void FlushPendingForwardGlassIfRead(ID3D11DeviceContext* context) {
     ps_t0->Release();
     return;
   }
+  const uint32_t flush_ps =
+      cmd_list != nullptr
+          ? renodx::utils::state::GetCurrentShaderHash(cmd_list, reshade::api::pipeline_stage::pixel_shader)
+          : 0u;
+  g_forward.glass_flush_source = "read";
+  g_forward.glass_flush_ps = flush_ps;
   ID3D11ShaderResourceView* null_srv = nullptr;
   context->PSSetShaderResources(0u, 1u, &null_srv);
   RunForwardGlassReflections(context);
@@ -8248,7 +8258,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   }
   ID3D11DeviceContext* context = GetImmediateContext(cmd_list);
   if (context == nullptr) return;
-  FlushPendingForwardGlassIfRead(context);
+  FlushPendingForwardGlassIfRead(cmd_list, context);
   // M2.4/M2.10: the whole observation, voxel reissue included, is timed while the profiler or the debug log is on: two
   // clock reads on every draw of the frame would otherwise be most of what the recorder measures.
   const SpikeScope observe_scope(&state.spike_frame.observe_us, profiler::Measuring());
@@ -8843,6 +8853,12 @@ inline void PublishRuntimeStats() {
   g_runtime_stats.forward_bytes = g_forward.bytes;
   g_runtime_stats.forward_reason = g_forward.reason;
   g_runtime_stats.forward_glass_reason = g_forward.glass_reason;
+  g_runtime_stats.forward_glass_flush_source = g_forward.glass_flush_source;
+  g_runtime_stats.forward_glass_flush_ps = g_forward.glass_flush_ps;
+  g_runtime_stats.forward_glass_diag_r0_luma = g_forward.glass_diag_r0_luma;
+  g_runtime_stats.forward_glass_diag_r1_luma = g_forward.glass_diag_r1_luma;
+  g_runtime_stats.forward_glass_diag_frr_luma = g_forward.glass_diag_frr_luma;
+  g_runtime_stats.forward_glass_diag_delta_max = g_forward.glass_diag_delta_max;
   {
     auto& registry = falcom_world::contract::Registry();
     std::shared_lock registry_lock(registry.mutex);
