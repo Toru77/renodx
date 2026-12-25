@@ -694,11 +694,7 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
     float3 probe_value = 0.0;
     if (WrvProbeColourAt(probe_hit, probe_front, probe_colour, sky_sampler, probe_lod, hit_probe_centre, hit_probe_slice,
                          probe_value, result.probe_colour_weight)) {
-      if (result.probe_colour_weight >= 0.75 || result.cache_weight <= 0.0) {
-        result.radiance = probe_value;
-      } else {
-        result.radiance = lerp(probe_value, result.cache_radiance, saturate(result.cache_weight));
-      }
+      result.radiance = probe_value;
       result.probe_colour_weight = 1.0;
     }
   }

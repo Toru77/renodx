@@ -6297,8 +6297,8 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   const auto captured = state.probe_captured_generation.find(key);
   if (captured != state.probe_captured_generation.end() && captured->second == target_generation) return;
 
-  const uint32_t draw_cap = static_cast<uint32_t>(std::clamp(std::lround(
-      std::isfinite(g_refl_probe_budget) ? g_refl_probe_budget : 128.f), 8L, 512L));
+  const uint32_t draw_cap = std::min(static_cast<uint32_t>(std::clamp(std::lround(
+      std::isfinite(g_refl_probe_budget) ? g_refl_probe_budget : 128.f), 8L, 512L)), 48u);
   const uint64_t triangles = StaticDrawTriangles(context, call);
   if (state.probe_frame_captures >= draw_cap) {
     state.probe_frame_deferred += 1u;
@@ -6882,7 +6882,7 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
   };
   ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, voxelize_draw);
   PassEnd(context, voxelize_row);
-  if (!call.indirect && g_wrv_static_mesh_cache >= 0.5f && state.static_cache_frame_captures < 8u) {
+  if (!call.indirect && g_wrv_static_mesh_cache >= 0.5f && state.static_cache_frame_captures < 4u) {
     ID3D11Device* cache_device = nullptr;
     context->GetDevice(&cache_device);
     if (cache_device != nullptr) {

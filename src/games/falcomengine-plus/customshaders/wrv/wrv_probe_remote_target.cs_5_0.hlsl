@@ -50,9 +50,9 @@ void main(uint2 dispatch : SV_DispatchThreadID)
   const float vert_dist = abs(delta.y);
   const float4 frr = g_frr_in.Load(int3(p, 0));
   const bool is_hole = (frr.a < 0.75f || dot(frr.rgb, float3(1.0, 1.0, 1.0)) < 1e-4f);
-  // Qualify any reflective pixel on a different floor (> 4 m vertical separation) or far from the front probe
-  // (> 16 m) even if the upstairs front probe returned a wrong-room hit (frr.a == 1.0), plus any hole > 8 m away.
-  const bool qualify = (vert_dist > 4.0f && dist > 8.0f) || (dist > 16.0f) || (is_hole && dist > kWrvRemoteTargetMinDistance);
+  // Qualify any reflective pixel on a different floor (> 4 m vertical separation and > 8 m away) even if the upstairs
+  // front probe returned a wrong-room hit (frr.a == 1.0), plus any hole > 8 m away.
+  const bool qualify = (vert_dist > 4.0f && dist > 8.0f) || (is_hole && dist > kWrvRemoteTargetMinDistance);
   if (!qualify) return;
 
   const int3 fixed_position = (int3)(position * 16.0);
