@@ -100,7 +100,7 @@ float4 main(WrvProbeOutput input) : SV_Target0
   const float fill_scale = isfinite(wrv_relight_scale.w) ? max(wrv_relight_scale.w, 0.0) : 1.0;
   const float3 shadow_side_fill = sun_color * shadow_tint * fill_scale;
   const float3 hemi_fallback = lerp(float3(0.14, 0.13, 0.12), float3(0.36, 0.40, 0.48), normal.y * 0.5 + 0.5);
-  const float3 ambient = sh_valid ? max(sh_raw, 0.0) + shadow_side_fill : hemi_fallback;
+  const float3 ambient = sh_valid ? max(max(sh_raw, 0.0) + shadow_side_fill, hemi_fallback * 0.75) : hemi_fallback;
 
   const float sun_len_sq = dot(wrv_sun_dir.xyz, wrv_sun_dir.xyz);
   const float ndl = sun_len_sq > 1e-6 ? saturate(dot(normal, wrv_sun_dir.xyz * rsqrt(sun_len_sq))) : 0.0;
@@ -144,7 +144,7 @@ float4 main(WrvProbeOutput input) : SV_Target0
     const float fog_exp = (isfinite(fogExp_g) && fogExp_g > 0.0) ? fogExp_g : 1.0;
     float fog_factor = 1.0 - pow(max(1.0 - fog_dist, 1e-6), fog_exp);
     if (isfinite(fogHeightRangeInv_g) && abs(fogHeightRangeInv_g) > 1e-6) {
-      fog_factor *= saturate((input.world.y - fogHeight_g) * fogHeightRangeInv_g);
+      fog_factor *= 1.0 - saturate((input.world.y - fogHeight_g) * fogHeightRangeInv_g);
     }
     fog_factor = saturate(fog_factor * fogIntensity_g);
     lit = lerp(lit, max(fogColor_g, 0.0), fog_factor);
