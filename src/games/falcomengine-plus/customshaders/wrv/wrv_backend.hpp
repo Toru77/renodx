@@ -83,6 +83,7 @@ inline constexpr uint64_t kRecaptureWaveMaxFrames = 120u;
 // Telemetry only: an indirect draw's real triangle count needs a staging readback of its argument buffer, so the report
 // charges this estimate per indirect reissue and the caps never use it.
 inline constexpr uint64_t kIndirectTriangleEstimate = 6000u;
+inline constexpr uint32_t kMaxStaticCacheCapturesPerFrame = 6u;
 // The per-frame captured-key map keeps every key's last epoch; only entries this far behind can never be a hit again.
 inline constexpr size_t kMaxCapturedEpochEntries = 8192u;
 // M2.6 foliage caster learning: both the foliage and the solid draw-identity sets clear on overflow instead of growing.
@@ -6460,7 +6461,8 @@ struct PendingStaticCacheCapture {
 
 inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawCall& call, const WrvIaBuffers& ia,
                              const internal::VertexShaderInfo& vertex, bool shadow, bool ps_has_tex1,
-                             SavedReplayPipelineState* shared_saved_state = nullptr) {
+                             SavedReplayPipelineState* shared_saved_state = nullptr,
+                             PendingStaticCacheCapture* pending_static_cache = nullptr) {
   WrvBackendState& state = g_backend;
   if (!falcom_capture::CurrentFrameDemand().need_refl_probe) return;
   if (state.probe_tex[0] == nullptr || state.probe_ps == nullptr || state.probe_cb == nullptr) return;
@@ -6551,6 +6553,15 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
     ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, probe_draw);
   }
   PassEnd(context, profiler::WrvGpuRow::REFL_PROBE_CAPTURE);
+  if (!shadow && falcom_capture::CurrentFrameDemand().need_static_cache
+      && state.static_cache_frame_captures < kMaxStaticCacheCapturesPerFrame
+      && pending_static_cache != nullptr && !pending_static_cache->requested) {
+    const int32_t uv_slot =
+        (vertex.texcoord0_reg >= 1 && vertex.texcoord0_reg <= 6) ? (vertex.texcoord0_reg - 1) : -1;
+    pending_static_cache->requested = true;
+    pending_static_cache->key = key;
+    pending_static_cache->uv_slot = uv_slot;
+  }
   if (scene_cb != nullptr) scene_cb->Release();
 
   if (captured_map.size() >= kMaxCapturedEpochEntries) captured_map.clear();
@@ -7029,11 +7040,14 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
                   : nullptr;
               const internal::DrawCall replay_call = {
                   .indexed = entry.indexed,
+                  .indirect = entry.indirect,
                   .count = entry.count,
                   .instance_count = entry.instance_count,
                   .first = entry.first,
                   .vertex_offset = static_cast<uint32_t>(entry.vertex_offset),
                   .first_instance = entry.first_instance,
+                  .arguments = entry.indirect ? static_cache::GetIndirectArgsPool() : nullptr,
+                  .arguments_offset = entry.indirect ? (entry.indirect_args_slot * static_cache::kIndirectArgsStrideBytes) : 0u,
               };
               const WrvReplayDraw probe_draw = {
                   .geometry_shader = probe_gs,
@@ -7175,15 +7189,17 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
     ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, voxelize_draw);
   }
   PassEnd(context, voxelize_row);
-  if (!shadow && !call.indirect && falcom_capture::CurrentFrameDemand().need_static_cache
-      && state.static_cache_frame_captures < 4u) {
+  if (!shadow && falcom_capture::CurrentFrameDemand().need_static_cache
+      && state.static_cache_frame_captures < kMaxStaticCacheCapturesPerFrame) {
     const int32_t uv_slot =
-        (!shadow && vertex.texcoord0_reg >= 1 && vertex.texcoord0_reg <= 6) ? (vertex.texcoord0_reg - 1) : -1;
+        (vertex.texcoord0_reg >= 1 && vertex.texcoord0_reg <= 6) ? (vertex.texcoord0_reg - 1) : -1;
     if (pending_static_cache != nullptr && shared_saved_state != nullptr) {
-      pending_static_cache->requested = true;
-      pending_static_cache->key = key;
-      pending_static_cache->uv_slot = uv_slot;
-    } else {
+      if (!pending_static_cache->requested) {
+        pending_static_cache->requested = true;
+        pending_static_cache->key = key;
+        pending_static_cache->uv_slot = uv_slot;
+      }
+    } else if (!call.indirect) {
       ID3D11Device* cache_device = nullptr;
       context->GetDevice(&cache_device);
       if (cache_device != nullptr) {
@@ -9628,9 +9644,9 @@ inline void ObserveWrvDraw(falcom_capture::ObservedDraw* observed, const interna
     // do not rasterize as solid opaque rectangles in the reflection probe.
     if (frame_demand.need_refl_probe) {
       CaptureProbeDraw(context, call, ia, vertex, shadow, pixel_known && pixel.has_tex1,
-                       &shared_saved_state);
+                       &shared_saved_state, &pending_static_cache);
     }
-    // Restore the game's pipeline state once after both replays so static_cache::CaptureDraw sees original bindings.
+    // Restore the game's pipeline state once after both replays so static_cache capture sees original bindings.
     shared_saved_state.Restore();
     if (pending_static_cache.requested) {
       ID3D11Device* cache_device = nullptr;
@@ -9638,11 +9654,26 @@ inline void ObserveWrvDraw(falcom_capture::ObservedDraw* observed, const interna
       if (cache_device != nullptr) {
         const uint32_t max_entries = static_cast<uint32_t>(std::clamp(
             std::lround(std::isfinite(g_wrv_static_mesh_cache_max) ? g_wrv_static_mesh_cache_max : 512.f), 64L, 2048L));
-        static_cache::CaptureDraw(cache_device, context, state.frame_index, pending_static_cache.key, call.indexed,
-                                  call.count, call.instance_count, call.first, static_cast<int32_t>(call.vertex_offset),
-                                  call.first_instance, shadow, vertex.scene_cb_slot, vertex.shadow_cb_slot, max_entries,
-                                  state.static_cache_copy_cs, pending_static_cache.uv_slot,
-                                  pixel_known && pixel.has_tex1);
+        if (call.indirect) {
+          ID3D11ShaderResourceView* unculled_srv = nullptr;
+          uint32_t unculled_instances = 0u;
+          if (g_wrv_unculled_instance_capture >= 0.5f && call.arguments != nullptr) {
+            instance_cull::TryResolveUnculledForDraw(call.arguments, &unculled_srv, &unculled_instances);
+          }
+          static_cache::CaptureIndirectDraw(cache_device, context, state.frame_index, pending_static_cache.key,
+                                            call.indexed, call.arguments, call.arguments_offset, unculled_srv,
+                                            unculled_instances, shadow, vertex.scene_cb_slot, vertex.shadow_cb_slot,
+                                            max_entries, pending_static_cache.uv_slot,
+                                            pixel_known && pixel.has_tex1);
+          if (unculled_srv != nullptr) unculled_srv->Release();
+        } else {
+          static_cache::CaptureDraw(cache_device, context, state.frame_index, pending_static_cache.key, call.indexed,
+                                    call.count, call.instance_count, call.first,
+                                    static_cast<int32_t>(call.vertex_offset), call.first_instance, shadow,
+                                    vertex.scene_cb_slot, vertex.shadow_cb_slot, max_entries,
+                                    state.static_cache_copy_cs, pending_static_cache.uv_slot,
+                                    pixel_known && pixel.has_tex1);
+        }
         state.static_cache_frame_captures += 1u;
         cache_device->Release();
       }
@@ -9665,11 +9696,14 @@ inline void ObserveWrvDraw(falcom_capture::ObservedDraw* observed, const interna
               : nullptr;
           const internal::DrawCall replay_call = {
               .indexed = entry.indexed,
+              .indirect = entry.indirect,
               .count = entry.count,
               .instance_count = entry.instance_count,
               .first = entry.first,
               .vertex_offset = static_cast<uint32_t>(entry.vertex_offset),
               .first_instance = entry.first_instance,
+              .arguments = entry.indirect ? static_cache::GetIndirectArgsPool() : nullptr,
+              .arguments_offset = entry.indirect ? (entry.indirect_args_slot * static_cache::kIndirectArgsStrideBytes) : 0u,
           };
           const WrvReplayDraw voxelize_draw = {
               .geometry_shader = entry.from_shadow ? state.voxelize_shadow_gs : state.voxelize_camera_gs,
