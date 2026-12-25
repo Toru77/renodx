@@ -31,17 +31,10 @@ void main(
   const float mask = cb1[0].x * t0.Sample(s0_s, r0.xy).w;
   const float3 scene = t1.Sample(s1_s, r0.zw).xyz;
 
-  if (mask >= 1.0f && cb2[4].x <= 0.0f) {
-    o0.xyz = max(0.0f, scene);
-  } else {
-    const float3 scene_nits = renodx::color::pq::DecodeSafe(max(scene, 0.0f), 1.0f);
-    const float3 mask_fade_nits = SdrFadeColorToNits(cb2[2].xyz);
-    float3 blended_nits = lerp(mask_fade_nits, scene_nits, saturate(mask));
-    if (cb2[4].x > 0.0f) {
-      const float3 overlay_fade_nits = SdrFadeColorToNits(cb2[3].xyz);
-      blended_nits = lerp(blended_nits, overlay_fade_nits, saturate(cb2[4].x));
-    }
-    o0.xyz = renodx::color::pq::EncodeSafe(blended_nits, 1.0f);
+  float3 color = scene;
+  if (mask != 1.0f) {
+    color = lerp(SdrFadeColorToPq(cb2[2].xyz), scene, mask);
   }
+  o0.xyz = BlendPqWithSdrFade(color, cb2[3].xyz, cb2[4].x);
   o0.w = 1.0f;
 }
