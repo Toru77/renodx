@@ -74,6 +74,7 @@ inline float turbo_key = static_cast<float>(TurboKey::OFF);
 inline float turbo_button = static_cast<float>(TurboButton::OFF);
 inline float chromatic_aberration = 1.f;
 inline float film_grain = 1.f;
+inline float hdr_fade_fix = 1.f;
 inline float smooth_movement = 1.f;
 inline float walk_key = static_cast<float>(WalkKey::LEFT_ALT);
 inline float left_stick_dead_zone = 10.f;

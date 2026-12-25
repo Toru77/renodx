@@ -7,6 +7,9 @@
 
 #define DEBUG_LEVEL_0
 
+#include <atomic>
+
+#include <embed/0xB5740866.h>
 #include <embed/0xDC3991AB.h>
 
 #include <deps/imgui/imgui.h>
@@ -106,6 +109,9 @@ namespace {
 namespace options = fate_extra::options;
 namespace shader_rules = fate_extra::shader_rules;
 
+constexpr uint32_t ARENA_FADE_HASH = 0xB5740866u;
+std::atomic<bool> hdr10_swapchain{false};
+
 #ifndef FATE_EXTRA_TRACY
 void ApplyCpuOptimizations(float value) {
   options::fast_bone_upload = value;
@@ -175,6 +181,14 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     {shader_rules::FINAL_ENCODE_HASH,
      {.crc32 = shader_rules::FINAL_ENCODE_HASH, .on_drawn = fate_extra::frame_generation::OnFinalEncodeDrawn}},
     {shader_rules::DEPTH_HASH, {.crc32 = shader_rules::DEPTH_HASH, .code = __0xDC3991AB}},
+    {ARENA_FADE_HASH, {
+        .crc32 = ARENA_FADE_HASH,
+        .code = __0xB5740866,
+        .on_replace = [](reshade::api::command_list* /*cmd_list*/) {
+          return hdr10_swapchain.load(std::memory_order_acquire)
+                 && (options::hdr_fade_fix != 0.f);
+        },
+    }},
 };
 
 renodx::utils::settings::Settings settings = {
@@ -502,6 +516,19 @@ renodx::utils::settings::Settings settings = {
                  && fate_extra::game_tick::state.installed;
         },
     },
+#ifdef FATE_EXTRA_TRACY
+    new renodx::utils::settings::Setting{
+        .key = "HdrFadeFix",
+        .binding = &options::hdr_fade_fix,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "HDR Fade Fix",
+        .section = "Post Processing",
+        .tooltip = "Caps the post-process screen fade to 100 nits in HDR10 instead of blasting full peak brightness.",
+        .labels = {"Off", "On"},
+    },
+#endif
     new renodx::utils::settings::Setting{
         .key = "FrameGeneration",
         .binding = &options::frame_generation,
@@ -1353,6 +1380,10 @@ void OnPresetOff() {
 }
 
 void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  hdr10_swapchain.store(
+      swapchain != nullptr
+          && swapchain->get_color_space() == reshade::api::color_space::hdr10_st2084,
+      std::memory_order_release);
   if (resize) return;
   if (fate_extra::streamline::state.dlss_supported) return;
   auto* upscaler = renodx::utils::settings::FindSetting("Upscaler");
