@@ -483,6 +483,8 @@ struct WrvBackendState {
   uint64_t probe_front_swap_frame = 0u;
   bool probe_front_valid = false;
   bool probe_fill_active = false;
+  bool probe_swap_ready = false;
+  uint64_t probe_swap_ready_frame = 0u;
   bool probe_front_mips_dirty = false;
   bool probe_front_needs_calibration = false;
   uint64_t probe_fill_start_frame = 0u;
@@ -1414,6 +1416,8 @@ inline void ReleaseReflectionProbe(WrvBackendState& state) {
   state.probe_range = 0.f;
   state.probe_front_valid = false;
   state.probe_fill_active = false;
+  state.probe_swap_ready = false;
+  state.probe_swap_ready_frame = 0u;
   state.probe_front_mips_dirty = false;
   state.probe_front_needs_calibration = false;
   state.probe_target = 0u;
@@ -3210,6 +3214,8 @@ inline void UpdateClipmapOrigins(ID3D11DeviceContext* context, const float camer
     if (state.probe_tex[0] != nullptr) {
       state.probe_front_valid = false;
       state.probe_fill_active = false;
+      state.probe_swap_ready = false;
+      state.probe_swap_ready_frame = 0u;
       state.probe_fill_is_remote = false;
       state.probe_fill_cache_started = false;
       state.probe_fill_remote_slot = 0u;
@@ -6359,6 +6365,8 @@ inline bool EnsureReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
     context->ClearUnorderedAccessViewUint(state.probe_calib_accum_uav, zero_uint);
   }
   state.probe_floor_pending = false;
+  state.probe_swap_ready = false;
+  state.probe_swap_ready_frame = 0u;
   state.probe_front_needs_calibration = false;
   state.probe_remote_staging_pending = {};
   state.probe_remote_staging_idx = 0u;
@@ -6660,6 +6668,83 @@ struct SavedReplayIaVsState {
   }
 };
 
+inline void CopyProbeSlices(ID3D11DeviceContext* context, uint32_t dst_slice_base, ID3D11Texture2D* src_depth,
+                            ID3D11Texture2D* src_colour) {
+  WrvBackendState& state = g_backend;
+  if (context == nullptr || state.probe_tex[0] == nullptr || src_depth == nullptr) return;
+  for (uint32_t face = 0u; face < kWrvFaceCount; ++face) {
+    const UINT src_sub = D3D11CalcSubresource(0u, face, 1u);
+    const UINT dst_sub = D3D11CalcSubresource(0u, dst_slice_base + face, 1u);
+    context->CopySubresourceRegion(state.probe_tex[0], dst_sub, 0u, 0u, 0u, src_depth, src_sub, nullptr);
+  }
+  if (state.probe_colour_tex[0] == nullptr || src_colour == nullptr) return;
+  for (uint32_t face = 0u; face < kWrvFaceCount; ++face) {
+    for (uint32_t mip = 0u; mip < state.probe_colour_mips; ++mip) {
+      const UINT src_sub = D3D11CalcSubresource(mip, face, state.probe_colour_mips);
+      const UINT dst_sub = D3D11CalcSubresource(mip, dst_slice_base + face, state.probe_colour_mips);
+      context->CopySubresourceRegion(state.probe_colour_tex[0], dst_sub, 0u, 0u, 0u, src_colour, src_sub,
+                                     nullptr);
+    }
+  }
+}
+
+inline void FinalizeFrontProbeSwap(ID3D11DeviceContext* context) {
+  WrvBackendState& state = g_backend;
+  const uint32_t extra_slots = state.probe_extra_slots;
+  const uint32_t history_slots =
+      (g_wrv_multi_probe_remote >= 0.5f && extra_slots > 0u) ? (extra_slots - 1u) : extra_slots;
+  if (history_slots > 0u && state.probe_front_valid) {
+    const float min_spacing = std::clamp(
+        std::isfinite(g_wrv_multi_probe_spacing) ? g_wrv_multi_probe_spacing : 10.f, 4.f, 32.f);
+    const float min_spacing_sq = min_spacing * min_spacing;
+    bool spaced = true;
+    uint32_t chosen_slot = 0u;
+    bool found_empty = false;
+    uint64_t oldest_frame = std::numeric_limits<uint64_t>::max();
+    for (uint32_t slot = 0u; slot < history_slots; ++slot) {
+      if (!state.extra_probe_valid[slot]) {
+        if (!found_empty) {
+          chosen_slot = slot;
+          found_empty = true;
+        }
+        continue;
+      }
+      const float hx = state.probe_front_centre[0] - state.extra_probe_centres[slot][0];
+      const float hy = state.probe_front_centre[1] - state.extra_probe_centres[slot][1];
+      const float hz = state.probe_front_centre[2] - state.extra_probe_centres[slot][2];
+      if (hx * hx + hy * hy + hz * hz < min_spacing_sq) {
+        spaced = false;
+        break;
+      }
+      if (!found_empty && state.extra_probe_frame[slot] < oldest_frame) {
+        oldest_frame = state.extra_probe_frame[slot];
+        chosen_slot = slot;
+      }
+    }
+    if (spaced) {
+      CopyProbeSlices(context, (chosen_slot + 1u) * kWrvFaceCount, state.probe_tex[0], state.probe_colour_tex[0]);
+      state.extra_probe_centres[chosen_slot] = state.probe_front_centre;
+      state.extra_probe_valid[chosen_slot] = true;
+      state.extra_probe_frame[chosen_slot] = state.frame_index;
+    }
+  }
+  CopyProbeSlices(context, 0u, state.probe_tex[1], state.probe_colour_tex[1]);
+  state.probe_front_centre = state.probe_back_centre;
+  state.probe_front_forward = state.probe_back_forward;
+  state.probe_front_generation = state.probe_back_generation;
+  state.probe_front_valid = true;
+  state.probe_fill_active = false;
+  state.probe_fill_cache_started = false;
+  state.probe_front_mips_dirty = false;
+  state.probe_front_needs_calibration = false;
+  state.probe_swap_ready = false;
+  state.probe_swap_ready_frame = 0u;
+  state.probe_target = 0u;
+  state.probe_swaps += 1u;
+  state.probe_swap_frame = state.frame_index;
+  state.probe_front_swap_frame = state.frame_index;
+}
+
 // Frame-start lifecycle: release when the probe is off, rebuild on a shape change, finish and swap a quiet fill, start a
 // fill when there is no valid front probe or the camera left its re-anchor distance, then publish the constants the GS, PS
 // and seed pass read.
@@ -6694,7 +6779,8 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
     WrvProbeCb cb = {};
     for (uint32_t axis = 0u; axis < 3u; ++axis) {
       cb.front_centre[axis] = state.probe_front_valid ? state.probe_front_centre[axis] : desired_centre[axis];
-      cb.back_centre[axis] = state.probe_fill_active ? state.probe_back_centre[axis] : state.probe_front_centre[axis];
+      cb.back_centre[axis] = (state.probe_fill_active || state.probe_swap_ready) ? state.probe_back_centre[axis]
+                                                                                 : state.probe_front_centre[axis];
     }
     cb.front_centre[3] = state.probe_front_valid ? 1.f : 0.f;
     // wrv_probe_back_centre.w is unused by shaders and the runtime GS, so carry direct-lit capture brightness here.
@@ -6756,6 +6842,8 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         state.probe_generation += 1u;
         state.probe_back_generation = state.probe_generation;
         state.probe_fill_active = true;
+        state.probe_swap_ready = false;
+        state.probe_swap_ready_frame = 0u;
         state.probe_fill_is_remote = is_remote;
         state.probe_fill_cache_started = false;
         state.probe_fill_remote_slot = is_remote ? remote_slot : 0u;
@@ -6802,22 +6890,29 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         }
       };
 
-      const auto copy_probe_slices = [&](uint32_t dst_slice_base, ID3D11Texture2D* src_depth,
-                                         ID3D11Texture2D* src_colour) {
-        if (state.probe_tex[0] == nullptr || src_depth == nullptr) return;
-        for (uint32_t face = 0u; face < kWrvFaceCount; ++face) {
-          const UINT src_sub = D3D11CalcSubresource(0u, face, 1u);
-          const UINT dst_sub = D3D11CalcSubresource(0u, dst_slice_base + face, 1u);
-          context->CopySubresourceRegion(state.probe_tex[0], dst_sub, 0u, 0u, 0u, src_depth, src_sub, nullptr);
-        }
-        if (state.probe_colour_tex[0] == nullptr || src_colour == nullptr) return;
-        for (uint32_t face = 0u; face < kWrvFaceCount; ++face) {
-          for (uint32_t mip = 0u; mip < state.probe_colour_mips; ++mip) {
-            const UINT src_sub = D3D11CalcSubresource(mip, face, state.probe_colour_mips);
-            const UINT dst_sub = D3D11CalcSubresource(mip, dst_slice_base + face, state.probe_colour_mips);
-            context->CopySubresourceRegion(state.probe_colour_tex[0], dst_sub, 0u, 0u, 0u, src_colour, src_sub,
-                                           nullptr);
+      const auto run_gather_and_mips = [&](bool allow_gather) {
+        if (state.probe_colour_tex[1] != nullptr) {
+          SavedComputeState saved_compute;
+          saved_compute.Save(context);
+          if (allow_gather && state.probe_front_valid && state.probe_colour_gather_cs != nullptr
+              && state.probe_srv[0] != nullptr && state.probe_colour_srv[0] != nullptr
+              && state.probe_srv[1] != nullptr && state.probe_colour_uav[1] != nullptr
+              && state.probe_cb != nullptr) {
+            std::array<ID3D11ShaderResourceView*, 3> srvs = {
+                state.probe_srv[0], state.probe_colour_srv[0], state.probe_srv[1]};
+            ID3D11Buffer* probe_cb = state.probe_cb;
+            context->CSSetConstantBuffers(9u, 1u, &probe_cb);
+            context->CSSetShaderResources(0u, 3u, srvs.data());
+            context->CSSetShader(state.probe_colour_gather_cs, nullptr, 0u);
+            context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_colour_uav[1], nullptr);
+            context->Dispatch(CeilDiv(state.probe_resolution, 8u), CeilDiv(state.probe_resolution, 8u),
+                              kWrvFaceCount);
+            context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+            context->CSSetShaderResources(0u, 3u, kNullSrvs);
+            context->CSSetConstantBuffers(9u, 1u, kNullCbs);
           }
+          DispatchProbeColourMips(context, 1u);
+          saved_compute.Restore(context);
         }
       };
 
@@ -6843,36 +6938,12 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         const uint64_t max_fill_frames =
             (state.probe_fill_is_remote ? kRemoteProbeFillMaxFrames : kProbeFillMaxFrames);
         if ((fill_frames >= 1u && quiet) || live_and_cache_done || fill_frames >= max_fill_frames) {
-          // Carry over only screen-lit refined texels (alpha > 0.65) onto the fresh direct-lit back probe before
-          // rebuilding mips and copying slices into the multi-probe array.
-          if (state.probe_colour_tex[1] != nullptr) {
-            SavedComputeState saved_compute;
-            saved_compute.Save(context);
-            if (!state.probe_fill_is_remote && state.probe_front_valid && state.probe_colour_gather_cs != nullptr
-                && state.probe_srv[0] != nullptr && state.probe_colour_srv[0] != nullptr
-                && state.probe_srv[1] != nullptr && state.probe_colour_uav[1] != nullptr
-                && state.probe_cb != nullptr) {
-              std::array<ID3D11ShaderResourceView*, 3> srvs = {
-                  state.probe_srv[0], state.probe_colour_srv[0], state.probe_srv[1]};
-              ID3D11Buffer* probe_cb = state.probe_cb;
-              context->CSSetConstantBuffers(9u, 1u, &probe_cb);
-              context->CSSetShaderResources(0u, 3u, srvs.data());
-              context->CSSetShader(state.probe_colour_gather_cs, nullptr, 0u);
-              context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_colour_uav[1], nullptr);
-              context->Dispatch(CeilDiv(state.probe_resolution, 8u), CeilDiv(state.probe_resolution, 8u),
-                                kWrvFaceCount);
-              context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
-              context->CSSetShaderResources(0u, 3u, kNullSrvs);
-              context->CSSetConstantBuffers(9u, 1u, kNullCbs);
-            }
-            DispatchProbeColourMips(context, 1u);
-            saved_compute.Restore(context);
-          }
           const uint32_t extra_slots = state.probe_extra_slots;
           if (state.probe_fill_is_remote) {
+            run_gather_and_mips(false);
             if (extra_slots >= 1u) {
               const uint32_t remote_slot = std::clamp(state.probe_fill_remote_slot, 1u, extra_slots);
-              copy_probe_slices(remote_slot * kWrvFaceCount, state.probe_tex[1], state.probe_colour_tex[1]);
+              CopyProbeSlices(context, remote_slot * kWrvFaceCount, state.probe_tex[1], state.probe_colour_tex[1]);
               state.extra_probe_centres[remote_slot - 1u] = state.probe_back_centre;
               state.extra_probe_valid[remote_slot - 1u] = true;
               state.extra_probe_frame[remote_slot - 1u] = state.frame_index;
@@ -6882,59 +6953,25 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
             state.probe_fill_remote_slot = 0u;
             state.probe_fill_active = false;
             state.probe_target = 0u;
-          } else {
-            const uint32_t history_slots =
-                (g_wrv_multi_probe_remote >= 0.5f && extra_slots > 0u) ? (extra_slots - 1u) : extra_slots;
-            if (history_slots > 0u && state.probe_front_valid) {
-              const float min_spacing = std::clamp(
-                  std::isfinite(g_wrv_multi_probe_spacing) ? g_wrv_multi_probe_spacing : 10.f, 4.f, 32.f);
-              const float min_spacing_sq = min_spacing * min_spacing;
-              bool spaced = true;
-              uint32_t chosen_slot = 0u;
-              bool found_empty = false;
-              uint64_t oldest_frame = std::numeric_limits<uint64_t>::max();
-              for (uint32_t slot = 0u; slot < history_slots; ++slot) {
-                if (!state.extra_probe_valid[slot]) {
-                  if (!found_empty) {
-                    chosen_slot = slot;
-                    found_empty = true;
-                  }
-                  continue;
-                }
-                const float hx = state.probe_front_centre[0] - state.extra_probe_centres[slot][0];
-                const float hy = state.probe_front_centre[1] - state.extra_probe_centres[slot][1];
-                const float hz = state.probe_front_centre[2] - state.extra_probe_centres[slot][2];
-                if (hx * hx + hy * hy + hz * hz < min_spacing_sq) {
-                  spaced = false;
-                  break;
-                }
-                if (!found_empty && state.extra_probe_frame[slot] < oldest_frame) {
-                  oldest_frame = state.extra_probe_frame[slot];
-                  chosen_slot = slot;
-                }
-              }
-              if (spaced) {
-                copy_probe_slices((chosen_slot + 1u) * kWrvFaceCount, state.probe_tex[0], state.probe_colour_tex[0]);
-                state.extra_probe_centres[chosen_slot] = state.probe_front_centre;
-                state.extra_probe_valid[chosen_slot] = true;
-                state.extra_probe_frame[chosen_slot] = state.frame_index;
-              }
-            }
-            copy_probe_slices(0u, state.probe_tex[1], state.probe_colour_tex[1]);
-            state.probe_front_centre = state.probe_back_centre;
-            state.probe_front_forward = state.probe_back_forward;
-            state.probe_front_generation = state.probe_back_generation;
-            state.probe_front_valid = true;
+          } else if (g_refl_probe_colour >= 0.5f && state.typed_uav_load && state.probe_colour_cs != nullptr
+                     && state.probe_colour_uav[1] != nullptr && state.probe_srv[1] != nullptr) {
+            // Defer the front-cube swap until OnProbeColourCapture runs gather, calibration, response=1.0 screen
+            // capture, and mips on probe[1] so probe[0] never displays raw uncalibrated colour.
             state.probe_fill_active = false;
             state.probe_fill_cache_started = false;
-            state.probe_front_mips_dirty = false;
-            state.probe_front_needs_calibration = true;
+            state.probe_swap_ready = true;
+            state.probe_swap_ready_frame = state.frame_index;
             state.probe_target = 0u;
-            state.probe_swaps += 1u;
-            state.probe_swap_frame = state.frame_index;
-            state.probe_front_swap_frame = state.frame_index;
+          } else {
+            run_gather_and_mips(true);
+            FinalizeFrontProbeSwap(context);
           }
         }
+      }
+      if (state.probe_swap_ready && state.frame_index >= state.probe_swap_ready_frame + 2u) {
+        // Fallback safety: if tonemap/OnProbeColourCapture did not run for 2+ frames, finalize without getting stuck.
+        run_gather_and_mips(true);
+        FinalizeFrontProbeSwap(context);
       }
       state.probe_frame_captures = 0u;
       state.probe_frame_deferred = 0u;
@@ -6953,7 +6990,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         if (!state.probe_trace_remote_geom_generation.empty()) state.probe_trace_remote_geom_generation.clear();
       }
 
-      if (!state.probe_fill_active) {
+      if (!state.probe_fill_active && !state.probe_swap_ready) {
         if (state.probe_front_mips_dirty && state.probe_colour_tex[0] != nullptr) {
           SavedComputeState saved_compute;
           saved_compute.Save(context);
@@ -7074,7 +7111,8 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         saved_ia_vs.Restore(context);
       }
       state.probe_reason = state.probe_fill_active ? (state.probe_fill_is_remote ? "filling_remote" : "filling")
-                                                   : (state.probe_front_valid ? "ok" : "empty");
+                                                   : (state.probe_swap_ready ? "finalizing"
+                                                                             : (state.probe_front_valid ? "ok" : "empty"));
     }
   }
 
@@ -8942,8 +8980,11 @@ inline void OnProbeColourCapture(reshade::api::command_list* cmd_list, reshade::
   }
   state.probe_colour_reason = "off";
   if (DesiredTier() == 0u || !ReflectionsActive() || g_refl_probe < 0.5f || g_refl_probe_colour < 0.5f) return;
-  if (!state.probe_front_valid || state.probe_srv[0] == nullptr || state.probe_colour_srv[0] == nullptr
-      || state.probe_colour_uav[0] == nullptr || state.probe_cb == nullptr) {
+  const bool swap_ready = state.probe_swap_ready && state.probe_srv[1] != nullptr
+      && state.probe_colour_srv[1] != nullptr && state.probe_colour_uav[1] != nullptr;
+  if ((!state.probe_front_valid && !swap_ready) || state.probe_srv[0] == nullptr
+      || state.probe_colour_srv[0] == nullptr || state.probe_colour_uav[0] == nullptr
+      || state.probe_cb == nullptr) {
     state.probe_colour_reason = "no_probe";
     return;
   }
@@ -8970,48 +9011,139 @@ inline void OnProbeColourCapture(reshade::api::command_list* cmd_list, reshade::
   ID3D11Buffer* probe_cb = state.probe_cb;
   std::array<ID3D11SamplerState*, 1> samplers = {state.linear_sampler};
   const uint32_t probe_groups = CeilDiv(state.probe_resolution, 8u);
-  if (state.probe_front_needs_calibration && state.probe_calibrate_accum_cs != nullptr
-      && state.probe_calibrate_apply_cs != nullptr && state.probe_calib_accum_uav != nullptr
-      && state.probe_calib_accum_srv != nullptr) {
-    const UINT zero_uint[4] = {0u, 0u, 0u, 0u};
-    inputs.context->ClearUnorderedAccessViewUint(state.probe_calib_accum_uav, zero_uint);
-    std::array<ID3D11ShaderResourceView*, 5> accum_srvs = {
-        inputs.color, inputs.depth, inputs.mrt0, state.probe_srv[0], state.probe_colour_srv[0]};
-    inputs.context->CSSetConstantBuffers(9u, 1u, &probe_cb);
-    inputs.context->CSSetShaderResources(0u, 5u, accum_srvs.data());
-    inputs.context->CSSetSamplers(0u, 1u, samplers.data());
-    inputs.context->CSSetShader(state.probe_calibrate_accum_cs, nullptr, 0u);
-    inputs.context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_calib_accum_uav, nullptr);
-    inputs.context->Dispatch(probe_groups, probe_groups, kWrvFaceCount);
-    inputs.context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
-    inputs.context->CSSetShaderResources(0u, 5u, kNullSrvs);
-    inputs.context->CSSetSamplers(0u, 1u, kNullSamplers);
+  if (swap_ready) {
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (state.probe_front_valid && state.probe_colour_gather_cs != nullptr) {
+      WrvProbeCb gather_cb = state.probe_cb_snapshot;
+      for (uint32_t axis = 0u; axis < 3u; ++axis) {
+        gather_cb.front_centre[axis] = state.probe_front_centre[axis];
+        gather_cb.back_centre[axis] = state.probe_back_centre[axis];
+      }
+      gather_cb.front_centre[3] = 1.f;
+      gather_cb.params[2] = 1.f;
+      if (SUCCEEDED(inputs.context->Map(state.probe_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+        std::memcpy(mapped.pData, &gather_cb, sizeof(gather_cb));
+        inputs.context->Unmap(state.probe_cb, 0u);
+      }
+      std::array<ID3D11ShaderResourceView*, 3> gather_srvs = {
+          state.probe_srv[0], state.probe_colour_srv[0], state.probe_srv[1]};
+      inputs.context->CSSetConstantBuffers(9u, 1u, &probe_cb);
+      inputs.context->CSSetShaderResources(0u, 3u, gather_srvs.data());
+      inputs.context->CSSetShader(state.probe_colour_gather_cs, nullptr, 0u);
+      inputs.context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_colour_uav[1], nullptr);
+      inputs.context->Dispatch(probe_groups, probe_groups, kWrvFaceCount);
+      inputs.context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+      inputs.context->CSSetShaderResources(0u, 3u, kNullSrvs);
+      inputs.context->CSSetConstantBuffers(9u, 1u, kNullCbs);
+    }
 
-    std::array<ID3D11ShaderResourceView*, 2> apply_srvs = {state.probe_calib_accum_srv, state.probe_srv[0]};
-    inputs.context->CSSetShaderResources(0u, 2u, apply_srvs.data());
-    inputs.context->CSSetShader(state.probe_calibrate_apply_cs, nullptr, 0u);
-    inputs.context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_colour_uav[0], nullptr);
+    WrvProbeCb back_cb = state.probe_cb_snapshot;
+    for (uint32_t axis = 0u; axis < 3u; ++axis) {
+      back_cb.front_centre[axis] = state.probe_back_centre[axis];
+      back_cb.back_centre[axis] = state.probe_back_centre[axis];
+    }
+    back_cb.front_centre[3] = 1.f;
+    back_cb.params[2] = 0.f;
+    if (SUCCEEDED(inputs.context->Map(state.probe_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+      std::memcpy(mapped.pData, &back_cb, sizeof(back_cb));
+      inputs.context->Unmap(state.probe_cb, 0u);
+    }
+
+    if (state.probe_calibrate_accum_cs != nullptr && state.probe_calibrate_apply_cs != nullptr
+        && state.probe_calib_accum_uav != nullptr && state.probe_calib_accum_srv != nullptr) {
+      const UINT zero_uint[4] = {0u, 0u, 0u, 0u};
+      inputs.context->ClearUnorderedAccessViewUint(state.probe_calib_accum_uav, zero_uint);
+      std::array<ID3D11ShaderResourceView*, 5> accum_srvs = {
+          inputs.color, inputs.depth, inputs.mrt0, state.probe_srv[1], state.probe_colour_srv[1]};
+      inputs.context->CSSetConstantBuffers(9u, 1u, &probe_cb);
+      inputs.context->CSSetShaderResources(0u, 5u, accum_srvs.data());
+      inputs.context->CSSetSamplers(0u, 1u, samplers.data());
+      inputs.context->CSSetShader(state.probe_calibrate_accum_cs, nullptr, 0u);
+      inputs.context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_calib_accum_uav, nullptr);
+      inputs.context->Dispatch(probe_groups, probe_groups, kWrvFaceCount);
+      inputs.context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+      inputs.context->CSSetShaderResources(0u, 5u, kNullSrvs);
+      inputs.context->CSSetSamplers(0u, 1u, kNullSamplers);
+
+      std::array<ID3D11ShaderResourceView*, 2> apply_srvs = {state.probe_calib_accum_srv, state.probe_srv[1]};
+      inputs.context->CSSetShaderResources(0u, 2u, apply_srvs.data());
+      inputs.context->CSSetShader(state.probe_calibrate_apply_cs, nullptr, 0u);
+      inputs.context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_colour_uav[1], nullptr);
+      inputs.context->Dispatch(probe_groups, probe_groups, kWrvFaceCount);
+      inputs.context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+      inputs.context->CSSetShaderResources(0u, 2u, kNullSrvs);
+      inputs.context->CSSetConstantBuffers(9u, 1u, kNullCbs);
+    }
+
+    WrvPassCb swap_pass = inputs.pass;
+    swap_pass.trace_state[2] = std::bit_cast<uint32_t>(1.0f);
+    UploadPassConstants(inputs.context, swap_pass);
+    std::array<ID3D11ShaderResourceView*, 4> back_srvs = {inputs.color, inputs.depth, inputs.mrt0, state.probe_srv[1]};
+    inputs.context->CSSetConstantBuffers(9u, 1u, &probe_cb);
+    inputs.context->CSSetShaderResources(0u, 4u, back_srvs.data());
+    inputs.context->CSSetSamplers(0u, 1u, samplers.data());
+    inputs.context->CSSetShader(state.probe_colour_cs, nullptr, 0u);
+    inputs.context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_colour_uav[1], nullptr);
+    PassBegin(inputs.context, profiler::WrvGpuRow::REFL_PROBE_COLOUR);
     inputs.context->Dispatch(probe_groups, probe_groups, kWrvFaceCount);
+    PassEnd(inputs.context, profiler::WrvGpuRow::REFL_PROBE_COLOUR);
     inputs.context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
-    inputs.context->CSSetShaderResources(0u, 2u, kNullSrvs);
+    inputs.context->CSSetShaderResources(0u, 4u, kNullSrvs);
+    inputs.context->CSSetSamplers(0u, 1u, kNullSamplers);
     inputs.context->CSSetConstantBuffers(9u, 1u, kNullCbs);
-    state.probe_front_needs_calibration = false;
+
+    DispatchProbeColourMips(inputs.context, 1u);
+    FinalizeFrontProbeSwap(inputs.context);
+    UploadPassConstants(inputs.context, inputs.pass);
+    state.probe_cb_snapshot = back_cb;
+    if (SUCCEEDED(inputs.context->Map(state.probe_cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+      std::memcpy(mapped.pData, &back_cb, sizeof(back_cb));
+      inputs.context->Unmap(state.probe_cb, 0u);
+    }
+  } else {
+    if (state.probe_front_needs_calibration && state.probe_calibrate_accum_cs != nullptr
+        && state.probe_calibrate_apply_cs != nullptr && state.probe_calib_accum_uav != nullptr
+        && state.probe_calib_accum_srv != nullptr) {
+      const UINT zero_uint[4] = {0u, 0u, 0u, 0u};
+      inputs.context->ClearUnorderedAccessViewUint(state.probe_calib_accum_uav, zero_uint);
+      std::array<ID3D11ShaderResourceView*, 5> accum_srvs = {
+          inputs.color, inputs.depth, inputs.mrt0, state.probe_srv[0], state.probe_colour_srv[0]};
+      inputs.context->CSSetConstantBuffers(9u, 1u, &probe_cb);
+      inputs.context->CSSetShaderResources(0u, 5u, accum_srvs.data());
+      inputs.context->CSSetSamplers(0u, 1u, samplers.data());
+      inputs.context->CSSetShader(state.probe_calibrate_accum_cs, nullptr, 0u);
+      inputs.context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_calib_accum_uav, nullptr);
+      inputs.context->Dispatch(probe_groups, probe_groups, kWrvFaceCount);
+      inputs.context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+      inputs.context->CSSetShaderResources(0u, 5u, kNullSrvs);
+      inputs.context->CSSetSamplers(0u, 1u, kNullSamplers);
+
+      std::array<ID3D11ShaderResourceView*, 2> apply_srvs = {state.probe_calib_accum_srv, state.probe_srv[0]};
+      inputs.context->CSSetShaderResources(0u, 2u, apply_srvs.data());
+      inputs.context->CSSetShader(state.probe_calibrate_apply_cs, nullptr, 0u);
+      inputs.context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_colour_uav[0], nullptr);
+      inputs.context->Dispatch(probe_groups, probe_groups, kWrvFaceCount);
+      inputs.context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+      inputs.context->CSSetShaderResources(0u, 2u, kNullSrvs);
+      inputs.context->CSSetConstantBuffers(9u, 1u, kNullCbs);
+      state.probe_front_needs_calibration = false;
+    }
+    std::array<ID3D11ShaderResourceView*, 4> srvs = {inputs.color, inputs.depth, inputs.mrt0, state.probe_srv[0]};
+    inputs.context->CSSetConstantBuffers(9u, 1u, &probe_cb);
+    inputs.context->CSSetShaderResources(0u, 4u, srvs.data());
+    inputs.context->CSSetSamplers(0u, 1u, samplers.data());
+    inputs.context->CSSetShader(state.probe_colour_cs, nullptr, 0u);
+    inputs.context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_colour_uav[0], nullptr);
+    PassBegin(inputs.context, profiler::WrvGpuRow::REFL_PROBE_COLOUR);
+    inputs.context->Dispatch(probe_groups, probe_groups, kWrvFaceCount);
+    PassEnd(inputs.context, profiler::WrvGpuRow::REFL_PROBE_COLOUR);
+    inputs.context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
+    inputs.context->CSSetShaderResources(0u, 4u, kNullSrvs);
+    inputs.context->CSSetSamplers(0u, 1u, kNullSamplers);
+    inputs.context->CSSetConstantBuffers(9u, 1u, kNullCbs);
+    // M3.24a: the write touched mip 0 only, so the front cube's chain is rebuilt from it before anything reads a LOD.
+    DispatchProbeColourMips(inputs.context, 0u);
   }
-  std::array<ID3D11ShaderResourceView*, 4> srvs = {inputs.color, inputs.depth, inputs.mrt0, state.probe_srv[0]};
-  inputs.context->CSSetConstantBuffers(9u, 1u, &probe_cb);
-  inputs.context->CSSetShaderResources(0u, 4u, srvs.data());
-  inputs.context->CSSetSamplers(0u, 1u, samplers.data());
-  inputs.context->CSSetShader(state.probe_colour_cs, nullptr, 0u);
-  inputs.context->CSSetUnorderedAccessViews(0u, 1u, &state.probe_colour_uav[0], nullptr);
-  PassBegin(inputs.context, profiler::WrvGpuRow::REFL_PROBE_COLOUR);
-  inputs.context->Dispatch(probe_groups, probe_groups, kWrvFaceCount);
-  PassEnd(inputs.context, profiler::WrvGpuRow::REFL_PROBE_COLOUR);
-  inputs.context->CSSetUnorderedAccessViews(0u, 1u, kNullUavs, nullptr);
-  inputs.context->CSSetShaderResources(0u, 4u, kNullSrvs);
-  inputs.context->CSSetSamplers(0u, 1u, kNullSamplers);
-  inputs.context->CSSetConstantBuffers(9u, 1u, kNullCbs);
-  // M3.24a: the write touched mip 0 only, so the front cube's chain is rebuilt from it before anything reads a LOD.
-  DispatchProbeColourMips(inputs.context, 0u);
   if (g_wrv_multi_probe_remote >= 0.5f && state.probe_extra_slots >= 1u
       && state.extra_probe_valid[state.probe_extra_slots - 1u] && state.probe_remote_depth_srv != nullptr
       && state.probe_remote_colour_uav != nullptr) {
