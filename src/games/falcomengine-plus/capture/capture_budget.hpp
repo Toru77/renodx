@@ -73,8 +73,8 @@ inline bool CanAdmitStaticReplay(ReplayConsumer consumer) {
   internal::EnsureBudgetCurrentFrame();
   const auto index = static_cast<size_t>(consumer);
   if (index >= internal::g_frame_budget.consumer_static_replays.size()) return false;
+  if (consumer == ReplayConsumer::WRV_PROBE) return true;
   if (internal::g_probe_burst_active.load(std::memory_order_relaxed)) {
-    if (consumer == ReplayConsumer::WRV_PROBE) return true;
     return internal::g_frame_budget.consumer_static_replays[index] < kProbeBurstOtherFloorPerFrame;
   }
   if (internal::g_frame_budget.consumer_static_replays[index] < kMinConsumerStaticReplaysPerFrame) return true;

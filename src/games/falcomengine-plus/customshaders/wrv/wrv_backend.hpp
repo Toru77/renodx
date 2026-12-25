@@ -90,8 +90,8 @@ inline constexpr size_t kMaxFoliagePairEntries = 8192u;
 // the frame cap that ends a fill the capture can never make quiet.
 inline constexpr uint64_t kProbeTrianglesPerFrame = 1000000u;
 inline constexpr uint32_t kProbeIndirectPerFrame = 16u;
-inline constexpr uint64_t kProbeFillMaxFrames = 5u;
-inline constexpr uint64_t kRemoteProbeFillMaxFrames = 5u;
+inline constexpr uint64_t kProbeFillMaxFrames = 90u;
+inline constexpr uint64_t kRemoteProbeFillMaxFrames = 6u;
 // M3.24a: a 1024-texel probe face has 11 mip levels, so the per-level colour views are sized for the largest probe.
 inline constexpr uint32_t kProbeColourMipLevels = 11u;
 // M3.24d: how long a probe swap cross-fades in the reflection denoiser (about a quarter second at 60 fps), so every probe
@@ -6402,9 +6402,8 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
   const auto captured = captured_map.find(key);
   if (captured != captured_map.end() && captured->second == target_generation) return;
 
-  const uint32_t user_budget = static_cast<uint32_t>(std::clamp(std::lround(
+  const uint32_t draw_cap = static_cast<uint32_t>(std::clamp(std::lround(
       std::isfinite(g_refl_probe_budget) ? g_refl_probe_budget : 128.f), 8L, 512L));
-  const uint32_t draw_cap = (state.probe_fill_active ? std::min(user_budget, 56u) : user_budget);
   const uint64_t triangles = StaticDrawTriangles(context, call);
   if (state.probe_frame_captures >= draw_cap
       || !falcom_capture::CanAdmitStaticReplay(falcom_capture::ReplayConsumer::WRV_PROBE)) {
@@ -6700,8 +6699,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         const bool quiet = state.probe_frame_captures == 0u && state.probe_frame_deferred == 0u;
         const uint64_t max_fill_frames =
             (state.probe_fill_is_remote ? kRemoteProbeFillMaxFrames : kProbeFillMaxFrames);
-        if ((fill_frames >= 2u && state.probe_frame_deferred == 0u) || (fill_frames >= 1u && quiet)
-            || fill_frames >= max_fill_frames) {
+        if ((fill_frames >= 1u && quiet) || fill_frames >= max_fill_frames) {
           // Carry over only screen-lit refined texels (alpha > 0.65) onto the fresh direct-lit back probe before
           // rebuilding mips and copying slices into the multi-probe array.
           if (state.probe_colour_tex[1] != nullptr) {
@@ -6861,7 +6859,7 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
         SavedReplayIaVsState saved_ia_vs;
         saved_ia_vs.Save(context);
         static_cache::ReplayForProbe(
-            context, state.probe_back_generation, 10u, 75000u,
+            context, state.probe_back_generation, 24u, 150000u,
             [&](const static_cache::StaticMeshEntry& entry) {
               ID3D11GeometryShader* probe_gs = state.probe_camera_gs;
               if (entry.from_shadow) {
