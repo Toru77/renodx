@@ -359,6 +359,7 @@ struct CliOptions {
   float wrv_planar_ref_y = 0.0f;
   uint32_t wrv_live_frames = 0u;
   bool wrv_live_move = false;
+  float wrv_live_roughness = -1.0f;
   bool keep_billboard = false;
   bool list_passes = false;
   bool has_dump_draw = false;
@@ -506,6 +507,7 @@ void PrintUsage() {
       << "  --wrv-planar-ref <y> Render true planar reflection ground truth across horizontal plane Y=<y>\n"
       << "  --wrv-live-frames <N> Run N frames through the real unmodified falcom_wrv::backend\n"
       << "  --wrv-live-move      Simulate camera translation during the middle third of --wrv-live-frames\n"
+      << "  --wrv-live-roughness <val> Override g_refl_forward_glass_roughness (default: addon default)\n"
       << "  --keep-billboard     Include distant billboard PS (0x82E510D8) during WRV probe capture\n"
       << "  --list-passes        Print RenderDoc-style pass summary table\n"
       << "  --dump-draw <index>  Save bound RTV0 of draw <index> to draw_<index>_rtv0.png\n"
@@ -544,6 +546,15 @@ bool ParseCli(int argc, char** argv, CliOptions* out) {
       out->wrv_live_frames = val;
     } else if (arg == "--wrv-live-move") {
       out->wrv_live_move = true;
+    } else if (arg == "--wrv-live-roughness" && i + 1 < argc) {
+      const std::string s = Trim(argv[++i]);
+      char* end = nullptr;
+      const float val = std::strtof(s.c_str(), &end);
+      if (end == s.c_str() || *end != '\0' || !std::isfinite(val)) {
+        std::cerr << "Invalid --wrv-live-roughness value\n";
+        return false;
+      }
+      out->wrv_live_roughness = val;
     } else if (arg == "--keep-billboard") {
       out->keep_billboard = true;
     } else if (arg == "--frame" && i + 1 < argc) {
@@ -1253,10 +1264,48 @@ class FrameReplayer {
     }
 
     PreScanWrvCommands();
+    uint32_t count_clear_rtv = 0u, count_clear_dsv = 0u, count_copy = 0u, count_dispatch = 0u;
+    uint32_t count_draw = 0u, count_draw_indexed = 0u, count_draw_inst = 0u, count_draw_idx_inst = 0u;
+    uint32_t count_draw_other = 0u;
+    {
+      size_t scan_off = 0u;
+      while (scan_off + sizeof(CommandHeader) <= commands_data_.size()) {
+        CommandHeader hdr = {};
+        std::memcpy(&hdr, commands_data_.data() + scan_off, sizeof(hdr));
+        scan_off += sizeof(hdr);
+        if (scan_off + hdr.payload_bytes > commands_data_.size()) break;
+        const uint8_t* payload = commands_data_.data() + scan_off;
+        scan_off += hdr.payload_bytes;
+        switch (static_cast<CommandKind>(hdr.kind)) {
+          case CommandKind::ClearRtv: ++count_clear_rtv; break;
+          case CommandKind::ClearDsv: ++count_clear_dsv; break;
+          case CommandKind::CopyResource: ++count_copy; break;
+          case CommandKind::Dispatch: ++count_dispatch; break;
+          case CommandKind::Draw:
+            if (hdr.payload_bytes >= sizeof(CmdDraw)) {
+              CmdDraw cmd = {};
+              std::memcpy(&cmd, payload, sizeof(cmd));
+              switch (static_cast<DrawKind>(cmd.draw_kind)) {
+                case DrawKind::Draw: ++count_draw; break;
+                case DrawKind::DrawIndexed: ++count_draw_indexed; break;
+                case DrawKind::DrawInstanced: ++count_draw_inst; break;
+                case DrawKind::DrawIndexedInstanced: ++count_draw_idx_inst; break;
+                default: ++count_draw_other; break;
+              }
+            }
+            break;
+          default: break;
+        }
+      }
+    }
+    const uint32_t total_draws = count_draw + count_draw_indexed + count_draw_inst + count_draw_idx_inst + count_draw_other;
     std::cout << std::format(
-        "Live WRV harness: {} frames (move={}), lighting_draw={} ({} shaders registered, {} forward_env patched).\n",
+        "Live WRV harness: {} frames (move={}), lighting_draw={} ({} shaders registered, {} forward_env patched).\n"
+        "Capture command summary: draws={} (Draw={}, DrawIndexed={}, DrawInstanced={}, DrawIndexedInstanced={}, other={}), "
+        "dispatches={}, clears=(rtv={}, dsv={}), copies={}, indirect_draws=0 (wrv_frame_format.hpp has no indirect draw command kind).\n",
         opts.wrv_live_frames, opts.wrv_live_move ? 1 : 0, wrv_lighting_draw_index_, shaders_.size(),
-        patched_ps_count);
+        patched_ps_count, total_draws, count_draw, count_draw_indexed, count_draw_inst, count_draw_idx_inst,
+        count_draw_other, count_dispatch, count_clear_rtv, count_clear_dsv, count_copy);
 
     D3D11_QUERY_DESC qd = {};
     qd.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
@@ -1270,6 +1319,10 @@ class FrameReplayer {
     LARGE_INTEGER qpc_freq = {};
     QueryPerformanceFrequency(&qpc_freq);
 
+    if (opts.wrv_live_roughness >= 0.0f) {
+      falcom_wrv::g_refl_forward_glass_roughness = opts.wrv_live_roughness;
+      std::cout << std::format("Override g_refl_forward_glass_roughness = {:.3f}\n", opts.wrv_live_roughness);
+    }
     const uint32_t total_frames = opts.wrv_live_frames;
     double sum_cpu_ms = 0.0;
     double sum_gpu_ms = 0.0;
@@ -1279,6 +1332,12 @@ class FrameReplayer {
     int32_t last_pretaa_rtv_id = kInvalidId;
     int32_t last_pretaa_res_id = kInvalidId;
     bool saved_pretaa = false;
+    bool logged_lighting_rtv0 = false;
+    bool logged_glass_rtv0 = false;
+    ComPtr<ID3D11Texture2D> pretaa_snapshot;
+    ComPtr<ID3D11ShaderResourceView> pretaa_snapshot_srv;
+    D3D11_TEXTURE2D_DESC pretaa_snapshot_desc = {};
+    int32_t pretaa_snapshot_res_id = kInvalidId;
 
     // Helper: find an SRV referencing a given resource_id (for clean pre-tonemap HDR scene capture).
     auto find_srv_for_res = [&](int32_t target_res_id) -> ID3D11ShaderResourceView* {
@@ -1325,8 +1384,9 @@ class FrameReplayer {
       size_t offset = 0u;
       uint32_t cmd_index = 0u;
       bool lighting_seen_this_frame = false;
-      ComPtr<ID3D11Texture2D> pretaa_snapshot;
-      D3D11_TEXTURE2D_DESC pretaa_snapshot_desc = {};
+      bool pretaa_snapshot_valid_this_frame = false;
+      bool pretaa_post_flush_this_frame = false;
+      bool glass_queued_this_frame = false;
 
       while (offset + sizeof(CommandHeader) <= commands_data_.size()) {
         CommandHeader hdr = {};
@@ -1474,6 +1534,14 @@ class FrameReplayer {
               }
               context_->VSSetShaderResources(0u, kMaxSrvs, vs_srvs.data());
               context_->PSSetShaderResources(0u, kMaxSrvs, ps_srvs.data());
+              if constexpr (kMaxSrvs <= 20u) {
+                ID3D11ShaderResourceView* t20_srv = default_t20_3d_srv_.Get();
+                context_->PSSetShaderResources(20u, 1u, &t20_srv);
+              }
+              if constexpr (kMaxSrvs <= 26u) {
+                ID3D11ShaderResourceView* t26_srv = default_t26_3d_srv_.Get();
+                context_->PSSetShaderResources(26u, 1u, &t26_srv);
+              }
               context_->VSSetSamplers(0u, kMaxSamplers, vs_samps.data());
               context_->PSSetSamplers(0u, kMaxSamplers, ps_samps.data());
 
@@ -1487,6 +1555,19 @@ class FrameReplayer {
                   auto vit = views_.find(static_cast<uint32_t>(cmd.rtvs[0]));
                   if (vit != views_.end()) {
                     last_pretaa_res_id = vit->second.record.resource_id;
+                    if (!logged_lighting_rtv0) {
+                      logged_lighting_rtv0 = true;
+                      if (auto rit = resources_.find(static_cast<uint32_t>(last_pretaa_res_id));
+                          rit != resources_.end()) {
+                        const uint32_t fmt = vit->second.record.desc.rtv.Format != DXGI_FORMAT_UNKNOWN
+                                                 ? static_cast<uint32_t>(vit->second.record.desc.rtv.Format)
+                                                 : rit->second.meta.dxgi_format;
+                        std::cout << std::format(
+                            "Lighting draw {} RTV0: res={} {}x{} fmt={} ({})\n",
+                            cmd.draw_index, last_pretaa_res_id, rit->second.meta.width, rit->second.meta.height,
+                            DxgiFormatName(fmt), fmt);
+                      }
+                    }
                   }
                 }
                 wrv_live::LiveOnLightingDraw();
@@ -1496,6 +1577,19 @@ class FrameReplayer {
                   auto vit = views_.find(static_cast<uint32_t>(cmd.rtvs[0]));
                   if (vit != views_.end()) {
                     wrv_glass_rtv0_res_id_ = vit->second.record.resource_id;
+                    if (!logged_glass_rtv0) {
+                      logged_glass_rtv0 = true;
+                      if (auto rit = resources_.find(static_cast<uint32_t>(wrv_glass_rtv0_res_id_));
+                          rit != resources_.end()) {
+                        const uint32_t fmt = vit->second.record.desc.rtv.Format != DXGI_FORMAT_UNKNOWN
+                                                 ? static_cast<uint32_t>(vit->second.record.desc.rtv.Format)
+                                                 : rit->second.meta.dxgi_format;
+                        std::cout << std::format(
+                            "Forward glass draw {} RTV0: res={} {}x{} fmt={} ({})\n",
+                            cmd.draw_index, wrv_glass_rtv0_res_id_, rit->second.meta.width, rit->second.meta.height,
+                            DxgiFormatName(fmt), fmt);
+                      }
+                    }
                   }
                 }
                 const bool indexed = (cmd.draw_kind == static_cast<uint32_t>(DrawKind::DrawIndexed) ||
@@ -1508,6 +1602,40 @@ class FrameReplayer {
                   wrv_live::LiveOnDrawIndexed(cmd.count, inst, cmd.first, cmd.vertex_offset, cmd.first_instance);
                 } else {
                   wrv_live::LiveOnDraw(cmd.count, inst, cmd.first, cmd.first_instance);
+                }
+                if (falcom_wrv::g_forward.glass_draw_count > 0u) {
+                  glass_queued_this_frame = true;
+                }
+                if (frame + 1u == total_frames && !pretaa_post_flush_this_frame &&
+                    glass_queued_this_frame &&
+                    wrv_glass_rtv0_res_id_ != kInvalidId &&
+                    falcom_wrv::g_forward.glass_traced > 0u &&
+                    falcom_wrv::g_forward.glass_draw_count == 0u) {
+                  if (auto rit = resources_.find(static_cast<uint32_t>(wrv_glass_rtv0_res_id_));
+                      rit != resources_.end() && rit->second.tex2d) {
+                    D3D11_TEXTURE2D_DESC sdesc = {};
+                    rit->second.tex2d->GetDesc(&sdesc);
+                    if (!pretaa_snapshot || pretaa_snapshot_desc.Width != sdesc.Width ||
+                        pretaa_snapshot_desc.Height != sdesc.Height ||
+                        pretaa_snapshot_desc.Format != sdesc.Format) {
+                      pretaa_snapshot.Reset();
+                      pretaa_snapshot_srv.Reset();
+                      D3D11_TEXTURE2D_DESC copy_desc = sdesc;
+                      copy_desc.Usage = D3D11_USAGE_DEFAULT;
+                      copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                      copy_desc.CPUAccessFlags = 0u;
+                      copy_desc.MiscFlags = 0u;
+                      if (SUCCEEDED(device_->CreateTexture2D(&copy_desc, nullptr, &pretaa_snapshot))) {
+                        pretaa_snapshot_desc = sdesc;
+                      }
+                    }
+                    if (pretaa_snapshot) {
+                      context_->CopyResource(pretaa_snapshot.Get(), rit->second.tex2d.Get());
+                      pretaa_snapshot_res_id = wrv_glass_rtv0_res_id_;
+                      pretaa_snapshot_valid_this_frame = true;
+                      pretaa_post_flush_this_frame = true;
+                    }
+                  }
                 }
               }
 
@@ -1530,30 +1658,45 @@ class FrameReplayer {
               if (is_lighting && lighting_seen_this_frame) {
                 wrv_live::LiveOnLightingDrawn();
               }
-              if (frame + 1u == total_frames && lighting_seen_this_frame &&
-                  wrv_glass_rtv0_res_id_ != kInvalidId && cmd.rtv_count > 0u &&
+              if (lighting_seen_this_frame && cmd.rtv_count > 0u &&
                   (is_lighting || IsForwardGlassDraw(cmd))) {
+                const int32_t target_res_id =
+                    wrv_glass_rtv0_res_id_ != kInvalidId ? wrv_glass_rtv0_res_id_ : last_pretaa_res_id;
                 auto vit = views_.find(static_cast<uint32_t>(cmd.rtvs[0]));
-                if (vit != views_.end() && vit->second.record.resource_id == wrv_glass_rtv0_res_id_) {
-                  if (auto rit = resources_.find(static_cast<uint32_t>(wrv_glass_rtv0_res_id_));
+                if (target_res_id != kInvalidId && vit != views_.end() &&
+                    vit->second.record.resource_id == target_res_id) {
+                  if (auto rit = resources_.find(static_cast<uint32_t>(target_res_id));
                       rit != resources_.end() && rit->second.tex2d) {
                     D3D11_TEXTURE2D_DESC sdesc = {};
                     rit->second.tex2d->GetDesc(&sdesc);
+                    const DXGI_FORMAT srv_fmt =
+                        (vit->second.record.desc.rtv.Format != DXGI_FORMAT_UNKNOWN)
+                            ? vit->second.record.desc.rtv.Format
+                            : sdesc.Format;
                     if (!pretaa_snapshot || pretaa_snapshot_desc.Width != sdesc.Width ||
                         pretaa_snapshot_desc.Height != sdesc.Height ||
                         pretaa_snapshot_desc.Format != sdesc.Format) {
                       pretaa_snapshot.Reset();
+                      pretaa_snapshot_srv.Reset();
                       D3D11_TEXTURE2D_DESC copy_desc = sdesc;
                       copy_desc.Usage = D3D11_USAGE_DEFAULT;
-                      copy_desc.BindFlags = 0u;
+                      copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
                       copy_desc.CPUAccessFlags = 0u;
                       copy_desc.MiscFlags = 0u;
                       if (SUCCEEDED(device_->CreateTexture2D(&copy_desc, nullptr, &pretaa_snapshot))) {
                         pretaa_snapshot_desc = sdesc;
+                        D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+                        srv_desc.Format = srv_fmt;
+                        srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                        srv_desc.Texture2D.MostDetailedMip = 0u;
+                        srv_desc.Texture2D.MipLevels = 1u;
+                        device_->CreateShaderResourceView(pretaa_snapshot.Get(), &srv_desc, &pretaa_snapshot_srv);
                       }
                     }
                     if (pretaa_snapshot) {
                       context_->CopyResource(pretaa_snapshot.Get(), rit->second.tex2d.Get());
+                      pretaa_snapshot_res_id = target_res_id;
+                      pretaa_snapshot_valid_this_frame = true;
                     }
                   }
                 }
@@ -1571,8 +1714,12 @@ class FrameReplayer {
         // at PS t0 before LiveOnTonemapCapture so OnSceneColourCapture (which flushes forward glass) and
         // OnProbeColourCapture read the actual HDR scene instead of HUD overlays.
         const int32_t scene_res_id =
-            wrv_glass_rtv0_res_id_ != kInvalidId ? wrv_glass_rtv0_res_id_ : last_pretaa_res_id;
-        ID3D11ShaderResourceView* scene_srv = find_srv_for_res(scene_res_id);
+            pretaa_snapshot_valid_this_frame ? pretaa_snapshot_res_id
+            : (wrv_glass_rtv0_res_id_ != kInvalidId ? wrv_glass_rtv0_res_id_ : last_pretaa_res_id);
+        ID3D11ShaderResourceView* scene_srv =
+            (pretaa_snapshot_valid_this_frame && pretaa_snapshot_srv)
+                ? pretaa_snapshot_srv.Get()
+                : find_srv_for_res(scene_res_id);
         ComPtr<ID3D11ShaderResourceView> temp_scene_srv;
         if (scene_srv == nullptr && scene_res_id != kInvalidId) {
           if (auto rit = resources_.find(static_cast<uint32_t>(scene_res_id));
@@ -1586,8 +1733,39 @@ class FrameReplayer {
           context_->PSSetShaderResources(0u, 1u, &scene_srv);
         }
         wrv_live::LiveOnTonemapCapture(last_depth_srv, last_mrt0_srv);
+        if (frame + 1u == total_frames && !pretaa_post_flush_this_frame &&
+            glass_queued_this_frame &&
+            wrv_glass_rtv0_res_id_ != kInvalidId &&
+            falcom_wrv::g_forward.glass_traced > 0u &&
+            falcom_wrv::g_forward.glass_draw_count == 0u) {
+          if (auto rit = resources_.find(static_cast<uint32_t>(wrv_glass_rtv0_res_id_));
+              rit != resources_.end() && rit->second.tex2d) {
+            D3D11_TEXTURE2D_DESC sdesc = {};
+            rit->second.tex2d->GetDesc(&sdesc);
+            if (!pretaa_snapshot || pretaa_snapshot_desc.Width != sdesc.Width ||
+                pretaa_snapshot_desc.Height != sdesc.Height ||
+                pretaa_snapshot_desc.Format != sdesc.Format) {
+              pretaa_snapshot.Reset();
+              pretaa_snapshot_srv.Reset();
+              D3D11_TEXTURE2D_DESC copy_desc = sdesc;
+              copy_desc.Usage = D3D11_USAGE_DEFAULT;
+              copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+              copy_desc.CPUAccessFlags = 0u;
+              copy_desc.MiscFlags = 0u;
+              if (SUCCEEDED(device_->CreateTexture2D(&copy_desc, nullptr, &pretaa_snapshot))) {
+                pretaa_snapshot_desc = sdesc;
+              }
+            }
+            if (pretaa_snapshot) {
+              context_->CopyResource(pretaa_snapshot.Get(), rit->second.tex2d.Get());
+              pretaa_snapshot_res_id = wrv_glass_rtv0_res_id_;
+              pretaa_snapshot_valid_this_frame = true;
+              pretaa_post_flush_this_frame = true;
+            }
+          }
+        }
         if (frame + 1u == total_frames && scene_res_id != kInvalidId) {
-          ID3D11Texture2D* save_tex = pretaa_snapshot.Get();
+          ID3D11Texture2D* save_tex = pretaa_snapshot_valid_this_frame ? pretaa_snapshot.Get() : nullptr;
           uint32_t save_w = pretaa_snapshot_desc.Width;
           uint32_t save_h = pretaa_snapshot_desc.Height;
           if (save_tex == nullptr) {
@@ -1599,11 +1777,18 @@ class FrameReplayer {
             }
           }
           if (save_tex != nullptr) {
+            UnbindRenderTargets();
+            UnbindAllSrvs();
+            context_->Flush();
             const fs::path out_png = opts.out_dir / "live_pretaa.png";
             if (SaveTexture2DPng(device_.Get(), context_.Get(), save_tex, 0u, out_png)) {
               saved_pretaa = true;
-              std::cout << std::format("Saved {} (res={} {}x{}, snapshot={})\n", out_png.string(), scene_res_id,
-                                       save_w, save_h, pretaa_snapshot != nullptr ? "yes" : "no");
+              std::cout << std::format(
+                  "Saved {} (res={} {}x{}, snapshot={}, post_flush={}, glass_traced={})\n",
+                  out_png.string(), scene_res_id, save_w, save_h,
+                  pretaa_snapshot_valid_this_frame ? "yes" : "no",
+                  pretaa_post_flush_this_frame ? "yes" : "no",
+                  falcom_wrv::g_forward.glass_traced);
             }
           }
         }
@@ -1682,6 +1867,29 @@ class FrameReplayer {
     }
     if (ID3D11Texture2D* gtex = falcom_wrv::g_forward.frr_glass.texture; gtex != nullptr) {
       SaveTexture2DPng(device_.Get(), context_.Get(), gtex, 0u, opts.out_dir / "live_glass_frr.png");
+    }
+    if (manifest_.backbuffer_res_id != kInvalidId) {
+      auto it = resources_.find(static_cast<uint32_t>(manifest_.backbuffer_res_id));
+      if (it != resources_.end() && it->second.tex2d) {
+        const fs::path out_png = opts.out_dir / "live_replayed_frame.png";
+        const DXGI_FORMAT override_fmt = (manifest_.swapchain_fmt != 0u)
+                                             ? static_cast<DXGI_FORMAT>(manifest_.swapchain_fmt)
+                                             : DXGI_FORMAT_UNKNOWN;
+        UnbindRenderTargets();
+        UnbindAllSrvs();
+        context_->Flush();
+        if (SaveTexture2DPng(device_.Get(), context_.Get(), it->second.tex2d.Get(), 0u, out_png, override_fmt)) {
+          std::cout << std::format("Saved {} (res={} {}x{} fmt={})\n", out_png.string(),
+                                   manifest_.backbuffer_res_id, it->second.meta.width, it->second.meta.height,
+                                   DxgiFormatName(static_cast<uint32_t>(override_fmt)));
+        } else {
+          std::cerr << "Failed to save live_replayed_frame.png\n";
+        }
+      } else {
+        std::cerr << "Backbuffer resource " << manifest_.backbuffer_res_id << " not found or not a Texture2D\n";
+      }
+    } else {
+      std::cerr << "Warning: manifest has no valid backbuffer_res_id.\n";
     }
     return true;
   }
