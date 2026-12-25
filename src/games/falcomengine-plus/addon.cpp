@@ -60,6 +60,7 @@
 #include "./framegen/framegen_camera.hpp"  // FG M4a: cb_scene camera for frame generation constants
 #include "./framegen/framegen_report.hpp"  // FG M7: debug report (Copy report)
 #include "./frame_queue.hpp"  // vendor-neutral one-frame queue (DXGI maximum frame latency)
+#include "./capture/capture_draw_observer.hpp"  // Unified D3D11 immediate-context draw observer
 #include "./extended_shadows_diag.hpp"  // Extended Shadows: M0 diagnostics and M1 cube shadow maps
 #include "./customshaders/wrv/wrv_report.hpp"  // WRV M0: debug log ring, runtime census and Copy report
 #include "./customshaders/wrv/wrv_backend.hpp"  // WRV M1: clipmap, voxelizer, relight, aniso mips, debug view
@@ -18107,9 +18108,9 @@ struct FeatureHookRegistrationState {
   bool framegen_census_hooks = false;
   bool framegen_inputs_hooks = false;
   bool framegen_camera_hooks = false;
-  bool ext_shadows_hooks = false;
-  bool wrv_report_hooks = false;
-  bool wrv_backend_hooks = false;
+  bool unified_draw_hooks = false;
+  bool wrv_report_dispatch_hook = false;
+  bool wrv_backend_dispatch_hook = false;
 };
 
 static FeatureHookRegistrationState g_feature_hook_state;
@@ -18263,59 +18264,46 @@ static void SyncFeatureHooks(bool force_disable) {
         reshade::unregister_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
         reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
       });
+  const bool want_unified_draw = want_ext_shadows || want_wrv_report || want_wrv_backend;
+  falcom_capture::SetDrawConsumers(falcom_capture::DrawConsumers{
+      .ext_shadows = want_ext_shadows ? falcom_extended_shadows::OnObservedDraw : nullptr,
+      .wrv_report = want_wrv_report ? falcom_wrv::OnObservedDraw : nullptr,
+      .wrv_backend = want_wrv_backend ? falcom_wrv::backend::OnObservedDraw : nullptr,
+      .wrv_report_indirect_dispatch = want_wrv_report ? falcom_wrv::OnIndirectDispatch : nullptr,
+  });
   sync_group(
-      g_feature_hook_state.ext_shadows_hooks, want_ext_shadows,
+      g_feature_hook_state.unified_draw_hooks, want_unified_draw,
       []() {
-        reshade::register_event<reshade::addon_event::draw>(falcom_extended_shadows::OnDraw);
-        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_extended_shadows::OnDrawIndexed);
+        reshade::register_event<reshade::addon_event::draw>(falcom_capture::OnDraw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_capture::OnDrawIndexed);
         reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
-            falcom_extended_shadows::OnDrawOrDispatchIndirect);
+            falcom_capture::OnDrawOrDispatchIndirect);
       },
       []() {
-        reshade::unregister_event<reshade::addon_event::draw>(falcom_extended_shadows::OnDraw);
-        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_extended_shadows::OnDrawIndexed);
+        reshade::unregister_event<reshade::addon_event::draw>(falcom_capture::OnDraw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_capture::OnDrawIndexed);
         reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
-            falcom_extended_shadows::OnDrawOrDispatchIndirect);
+            falcom_capture::OnDrawOrDispatchIndirect);
       });
   sync_group(
-      g_feature_hook_state.wrv_report_hooks, want_wrv_report,
-      []() {
-        reshade::register_event<reshade::addon_event::draw>(falcom_wrv::OnDraw);
-        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::OnDrawIndexed);
-        reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
-            falcom_wrv::OnDrawOrDispatchIndirect);
-        reshade::register_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
-      },
-      []() {
-        reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::OnDraw);
-        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::OnDrawIndexed);
-        reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
-            falcom_wrv::OnDrawOrDispatchIndirect);
-        reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
-      });
+      g_feature_hook_state.wrv_report_dispatch_hook, want_wrv_report,
+      []() { reshade::register_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch); },
+      []() { reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch); });
   sync_group(
-      g_feature_hook_state.wrv_backend_hooks, want_wrv_backend,
+      g_feature_hook_state.wrv_backend_dispatch_hook, want_wrv_backend,
       []() {
-        reshade::register_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
-        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
         // WRV M2.7a: the Kai SSGI mini-render geometry is skipped from these; on other games the latch is never set.
         if (IsKai()) {
           reshade::register_event<reshade::addon_event::draw>(OnDrawKaiSsgiMiniRender);
           reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexedKaiSsgiMiniRender);
         }
-        reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
-            falcom_wrv::backend::OnDrawOrDispatchIndirect);
         reshade::register_event<reshade::addon_event::dispatch>(falcom_wrv::backend::OnDispatch);
       },
       []() {
-        reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
-        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
         if (IsKai()) {
           reshade::unregister_event<reshade::addon_event::draw>(OnDrawKaiSsgiMiniRender);
           reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexedKaiSsgiMiniRender);
         }
-        reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
-            falcom_wrv::backend::OnDrawOrDispatchIndirect);
         reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::backend::OnDispatch);
       });
   sync_group(

@@ -49,6 +49,7 @@
 #include "../../../../utils/pipeline.hpp"
 #include "../../../../utils/shader.hpp"
 #include "../../../../utils/state.hpp"
+#include "../../capture/capture_draw_observer.hpp"
 #include "../../extended_shadows_diag.hpp"
 #include "../../frame_queue.hpp"
 #include "../../world/contract/dxbc_patch.hpp"
@@ -468,25 +469,16 @@ inline void AccumulateShadowOctants(const float* matrix, uint32_t* mask) {
 
 // Returns zero when the draw has no geometry identity to compare (no vertex or index buffer bound), so an empty
 // key never enters the shadow/G-buffer overlap ratio.
-inline uint64_t OverlapKey(ID3D11DeviceContext* context, const DrawCall& call) {
-  ID3D11Buffer* vb = nullptr;
-  UINT vb_stride = 0u;
-  UINT vb_offset = 0u;
-  context->IAGetVertexBuffers(0u, 1u, &vb, &vb_stride, &vb_offset);
-  ID3D11Buffer* ib = nullptr;
-  DXGI_FORMAT ib_format = DXGI_FORMAT_UNKNOWN;
-  UINT ib_offset = 0u;
-  context->IAGetIndexBuffer(&ib, &ib_format, &ib_offset);
-  if (vb != nullptr) vb->Release();
-  if (ib != nullptr) ib->Release();
-  if (vb == nullptr && ib == nullptr) return 0u;
+inline uint64_t OverlapKey(falcom_capture::ObservedDraw* observed, const DrawCall& call) {
+  observed->EnsureIaBuffers();
+  if (observed->vertex_buffer == 0u && observed->index_buffer == 0u) return 0u;
   uint64_t key = 0x9E3779B97F4A7C15ull;
   const auto mix = [&key](uint64_t value) {
     key ^= value + 0x9E3779B97F4A7C15ull + (key << 6u) + (key >> 2u);
   };
-  mix(reinterpret_cast<uintptr_t>(vb));
-  mix(reinterpret_cast<uintptr_t>(ib));
-  mix(static_cast<uint64_t>(vb_offset) << 32u | ib_offset);
+  mix(observed->vertex_buffer);
+  mix(observed->index_buffer);
+  mix(static_cast<uint64_t>(observed->vertex_offset) << 32u | observed->index_offset);
   mix(static_cast<uint64_t>(call.first) << 32u | call.count);
   return key;
 }
@@ -973,21 +965,18 @@ inline void PollShadowSamples(ID3D11DeviceContext* context) {
   }
 }
 
-inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& call) {
+inline void ObserveDraw(falcom_capture::ObservedDraw* observed, const DrawCall& call) {
   // The WRV backend depends on the same depth/camera/sun/classification pass, so observation also runs whenever a tier
   // is effective — including a debug view that implies Mid while WRV Quality is Off.
   if (!g_diag_enabled.load(std::memory_order_relaxed) && EffectiveTier() == 0u) return;
-  auto* device = cmd_list->get_device();
-  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d11) return;
-  auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
-  if (context == nullptr || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+  if (observed == nullptr || !observed->is_d3d11_immediate) return;
+  auto* context = observed->context;
 
   // Only the lighting hash, its depth dims and the cb_scene readback serve the WRV image. Every counter, overlap key,
   // frustum sample and census block below exists for the report, the log ring or the M0 census, so a diag-off frame
   // classifies the draw, counts it and dispatches to the observer that keeps the image working.
   const bool diag = g_diag_enabled.load(std::memory_order_relaxed);
-  const uint32_t ps_hash = renodx::utils::state::GetCurrentShaderHash(
-      cmd_list, reshade::api::pipeline_stage::pixel_shader);
+  const uint32_t ps_hash = observed->EnsurePixelShaderHash();
   if (diag) {
     CloseProducerTiming(context, "draw", ps_hash);
   }
@@ -998,12 +987,9 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
   g_render.draws_observed += 1u;
 
   if (diag) {
-    uint64_t vertex_pipeline = 0u;
-    uint64_t pixel_pipeline = 0u;
-    if (auto* shader_state = renodx::utils::shader::GetCurrentState(cmd_list); shader_state != nullptr) {
-      vertex_pipeline = shader_state->stage_states[renodx::utils::shader::VERTEX_INDEX].pipeline.handle;
-      pixel_pipeline = shader_state->stage_states[renodx::utils::shader::PIXEL_INDEX].pipeline.handle;
-    }
+    observed->EnsureShaderPipelines();
+    const uint64_t vertex_pipeline = observed->vertex_pipeline;
+    const uint64_t pixel_pipeline = observed->pixel_pipeline;
     VertexShaderInfo vertex = {};
     PixelShaderInfo pixel = {};
     bool pixel_known = false;
@@ -1021,13 +1007,10 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     const bool camera_view = vertex.view == falcom_world::contract::VsView::Camera;
     const bool before_lighting = g_render.frame_lighting_draws == 0u;
 
-    std::array<ID3D11RenderTargetView*, 8> rtvs = {};
-    ID3D11DepthStencilView* dsv = nullptr;
-    context->OMGetRenderTargets(static_cast<UINT>(rtvs.size()), rtvs.data(), &dsv);
-    uint32_t rtv_count = 0u;
-    for (auto* rtv : rtvs) {
-      if (rtv != nullptr) rtv_count += 1u;
-    }
+    observed->EnsureRenderTargets();
+    const auto& rtvs = observed->rtvs;
+    ID3D11DepthStencilView* dsv = observed->dsv;
+    const uint32_t rtv_count = observed->rtv_count;
 
     // Shadow passes bind a render target next to the depth view, so the light-view vertex shader is the discriminator.
     const bool shadow_candidate = dsv != nullptr && (light_view || rtv_count == 0u);
@@ -1037,7 +1020,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       if (call.indirect) {
         g_render.frame_shadow_indirect_draws += 1u;
       } else if (g_render.shadow_keys.size() < MAX_OVERLAP_KEYS) {
-        if (const uint64_t key = OverlapKey(context, call); key != 0u) g_render.shadow_keys.insert(key);
+        if (const uint64_t key = OverlapKey(observed, call); key != 0u) g_render.shadow_keys.insert(key);
       }
       SampleShadowFrustum(context, dsv, vertex.shadow_cb_slot);
     } else if (gbuffer_draw) {
@@ -1045,7 +1028,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       if (call.indirect) {
         g_render.frame_gbuffer_indirect_draws += 1u;
       } else if (g_render.gbuffer_keys.size() < MAX_OVERLAP_KEYS) {
-        if (const uint64_t key = OverlapKey(context, call); key != 0u) g_render.gbuffer_keys.insert(key);
+        if (const uint64_t key = OverlapKey(observed, call); key != 0u) g_render.gbuffer_keys.insert(key);
       }
     }
 
@@ -1120,10 +1103,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       }
     }
 
-    for (auto* rtv : rtvs) {
-      if (rtv != nullptr) rtv->Release();
-    }
-    if (dsv != nullptr) dsv->Release();
+    // rtvs and dsv are owned and released by falcom_capture::ObservedDraw.
   }
 
   if (IsKnownHash(ps_hash, LIGHTING_HASHES)) {
@@ -1584,46 +1564,26 @@ inline void OnDestroyPipeline(reshade::api::device* device, reshade::api::pipeli
   internal::g_shaders.pixel.erase(pipeline.handle);
 }
 
-// Draw / dispatch / present entry points, registered as ReShade events.
-inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t vertex_count, uint32_t instance_count,
-                   uint32_t first_vertex, uint32_t first_instance) {
-  internal::ObserveDraw(cmd_list, internal::DrawCall{.count = vertex_count, .instance_count = instance_count,
-                                                     .first = first_vertex, .first_instance = first_instance});
-  return false;
+// Unified draw observer and dispatch entry points.
+inline void OnObservedDraw(falcom_capture::ObservedDraw* observed) {
+  if (observed == nullptr) return;
+  const auto& call = observed->call;
+  internal::ObserveDraw(observed, internal::DrawCall{
+                                      .indexed = call.IsIndexed(),
+                                      .indirect = call.IsIndirect(),
+                                      .count = call.count,
+                                      .instance_count = call.instance_count,
+                                      .first = call.first,
+                                      .vertex_offset = static_cast<uint32_t>(call.vertex_offset),
+                                      .first_instance = call.first_instance,
+                                      .arguments = call.arguments,
+                                      .arguments_offset = call.arguments_offset,
+                                      .indirect_draw_count = call.indirect_draw_count,
+                                  });
 }
 
-inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_count, uint32_t instance_count,
-                          uint32_t first_index, int32_t vertex_offset, uint32_t first_instance) {
-  internal::ObserveDraw(cmd_list, internal::DrawCall{.indexed = true, .count = index_count,
-                                                     .instance_count = instance_count, .first = first_index,
-                                                     .vertex_offset = static_cast<uint32_t>(vertex_offset),
-                                                     .first_instance = first_instance});
-  return false;
-}
-
-inline bool OnDrawOrDispatchIndirect(reshade::api::command_list* cmd_list, reshade::api::indirect_command type,
-                                     reshade::api::resource buffer, uint64_t offset, uint32_t draw_count,
-                                     uint32_t stride) {
-  (void)stride;
-  if (type == reshade::api::indirect_command::draw) {
-    internal::ObserveDraw(cmd_list, internal::DrawCall{
-                                       .indirect = true,
-                                       .arguments = reinterpret_cast<ID3D11Buffer*>(static_cast<uintptr_t>(buffer.handle)),  // NOLINT(performance-no-int-to-ptr)
-                                       .arguments_offset = static_cast<uint32_t>(offset),
-                                       .indirect_draw_count = draw_count,
-                                   });
-  } else if (type == reshade::api::indirect_command::draw_indexed) {
-    internal::ObserveDraw(cmd_list, internal::DrawCall{
-                                       .indexed = true,
-                                       .indirect = true,
-                                       .arguments = reinterpret_cast<ID3D11Buffer*>(static_cast<uintptr_t>(buffer.handle)),  // NOLINT(performance-no-int-to-ptr)
-                                       .arguments_offset = static_cast<uint32_t>(offset),
-                                       .indirect_draw_count = draw_count,
-                                   });
-  } else if (type == reshade::api::indirect_command::dispatch) {
-    internal::ObserveDispatch(cmd_list);
-  }
-  return false;
+inline void OnIndirectDispatch(reshade::api::command_list* cmd_list) {
+  internal::ObserveDispatch(cmd_list);
 }
 
 inline bool OnDispatch(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uint32_t) {

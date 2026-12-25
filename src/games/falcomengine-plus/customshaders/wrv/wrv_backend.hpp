@@ -52,6 +52,7 @@
 #include "./wrv_forward.hpp"
 #include "./wrv_instance_cull.hpp"
 #include "../../capture/capture_demand.hpp"
+#include "../../capture/capture_draw_observer.hpp"
 #include "./wrv_report.hpp"
 #include "./wrv_scene_dump.hpp"
 #include "./wrv_static_cache.hpp"
@@ -3420,85 +3421,226 @@ inline uint64_t StaticDrawTriangles(ID3D11DeviceContext* context, const internal
   return primitives * call.instance_count;
 }
 
-inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawCall& call, bool shadow,
-                             int32_t shadow_cb_slot, ID3D11Buffer* scene_cb, const WrvReplayDraw& draw) {
-  WrvBackendState& state = g_backend;
-
-  std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> saved_rtvs = {};
-  ID3D11DepthStencilView* saved_dsv = nullptr;
-  std::array<ID3D11UnorderedAccessView*, 8> saved_uavs = {};
-  context->OMGetRenderTargetsAndUnorderedAccessViews(static_cast<UINT>(saved_rtvs.size()), saved_rtvs.data(), &saved_dsv,
-                                                     0u, static_cast<UINT>(saved_uavs.size()), saved_uavs.data());
-  UINT saved_rtv_slot_count = 0u;
-  for (UINT index = 0u; index < saved_rtvs.size(); ++index) {
-    if (saved_rtvs[index] != nullptr) saved_rtv_slot_count = index + 1u;
-  }
-
-  std::array<ID3D11Buffer*, 14> saved_gs_cb = {};
-  std::array<UINT, 14> saved_gs_first = {};
-  std::array<UINT, 14> saved_gs_count = {};
-  ID3D11GeometryShader* saved_gs = nullptr;
-  ID3D11PixelShader* saved_ps = nullptr;
-  ID3D11Buffer* saved_ps_constant = nullptr;
-  UINT saved_ps_constant_first = 0u;
-  UINT saved_ps_constant_count = 0u;
-  ID3D11Buffer* saved_ps_clipmap_cb = nullptr;
-  UINT saved_ps_clipmap_first = 0u;
-  UINT saved_ps_clipmap_count = 0u;
-  ID3D11Buffer* saved_ps_scene_cb = nullptr;
-  UINT saved_ps_scene_first = 0u;
-  UINT saved_ps_scene_count = 0u;
+struct SavedReplayPipelineState {
+  ID3D11DeviceContext* context = nullptr;
   ID3D11DeviceContext1* context1 = nullptr;
-  if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&context1)))) {
-    context1->GSGetConstantBuffers1(0u, 14u, saved_gs_cb.data(), saved_gs_first.data(), saved_gs_count.data());
-    context1->PSGetConstantBuffers1(draw.constants_slot, 1u, &saved_ps_constant, &saved_ps_constant_first,
-                                    &saved_ps_constant_count);
-    if (draw.ps_clipmap_cb != nullptr) {
-      context1->PSGetConstantBuffers1(11u, 1u, &saved_ps_clipmap_cb, &saved_ps_clipmap_first,
-                                      &saved_ps_clipmap_count);
+  bool saved = false;
+
+  std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvs = {};
+  ID3D11DepthStencilView* dsv = nullptr;
+  std::array<ID3D11UnorderedAccessView*, 8> uavs = {};
+  UINT rtv_slot_count = 0u;
+
+  std::array<ID3D11Buffer*, 14> gs_cb = {};
+  std::array<UINT, 14> gs_first = {};
+  std::array<UINT, 14> gs_count = {};
+  ID3D11GeometryShader* gs = nullptr;
+  ID3D11PixelShader* ps = nullptr;
+
+  bool save_ps_cb0 = false;
+  ID3D11Buffer* ps_cb0 = nullptr;
+  UINT ps_cb0_first = 0u;
+  UINT ps_cb0_count = 0u;
+
+  bool save_ps_cb9 = false;
+  ID3D11Buffer* ps_cb9 = nullptr;
+  UINT ps_cb9_first = 0u;
+  UINT ps_cb9_count = 0u;
+
+  bool save_ps_cb11 = false;
+  ID3D11Buffer* ps_cb11 = nullptr;
+  UINT ps_cb11_first = 0u;
+  UINT ps_cb11_count = 0u;
+
+  int32_t shadow_slot = -1;
+  ID3D11Buffer* shadow_cb = nullptr;
+  UINT shadow_first = 0u;
+  UINT shadow_count = 0u;
+
+  std::array<D3D11_VIEWPORT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> viewports = {};
+  UINT viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+  std::array<D3D11_RECT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> scissors = {};
+  UINT scissor_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+  ID3D11RasterizerState* rasterizer = nullptr;
+  ID3D11DepthStencilState* depth_state = nullptr;
+  UINT stencil_reference = 0u;
+  ID3D11BlendState* blend_state = nullptr;
+  FLOAT blend_factor[4] = {};
+  UINT sample_mask = 0u;
+
+  bool save_ps_t3 = false;
+  ID3D11ShaderResourceView* ps_t3 = nullptr;
+  bool save_ps_t1 = false;
+  ID3D11ShaderResourceView* ps_t1 = nullptr;
+
+  SavedReplayPipelineState() = default;
+  SavedReplayPipelineState(const SavedReplayPipelineState&) = delete;
+  SavedReplayPipelineState& operator=(const SavedReplayPipelineState&) = delete;
+
+  ~SavedReplayPipelineState() { Restore(); }
+
+  void Save(ID3D11DeviceContext* ctx, bool shadow, int32_t in_shadow_slot,
+            bool need_ps_cb0, bool need_ps_cb9, bool need_ps_cb11,
+            bool need_ps_t3, bool need_ps_t1) {
+    if (saved || ctx == nullptr) return;
+    context = ctx;
+    saved = true;
+    save_ps_cb0 = need_ps_cb0;
+    save_ps_cb9 = need_ps_cb9;
+    save_ps_cb11 = need_ps_cb11;
+    save_ps_t3 = need_ps_t3;
+    save_ps_t1 = need_ps_t1;
+    shadow_slot = (shadow && in_shadow_slot >= 0) ? in_shadow_slot : -1;
+
+    context->OMGetRenderTargetsAndUnorderedAccessViews(static_cast<UINT>(rtvs.size()), rtvs.data(), &dsv,
+                                                       0u, static_cast<UINT>(uavs.size()), uavs.data());
+    rtv_slot_count = 0u;
+    for (UINT index = 0u; index < rtvs.size(); ++index) {
+      if (rtvs[index] != nullptr) rtv_slot_count = index + 1u;
     }
-    if (draw.bind_ps_scene_cb) {
-      context1->PSGetConstantBuffers1(0u, 1u, &saved_ps_scene_cb, &saved_ps_scene_first, &saved_ps_scene_count);
-    }
-  } else {
-    context->GSGetConstantBuffers(0u, 14u, saved_gs_cb.data());
-    context->PSGetConstantBuffers(draw.constants_slot, 1u, &saved_ps_constant);
-    if (draw.ps_clipmap_cb != nullptr) {
-      context->PSGetConstantBuffers(11u, 1u, &saved_ps_clipmap_cb);
-    }
-    if (draw.bind_ps_scene_cb) {
-      context->PSGetConstantBuffers(0u, 1u, &saved_ps_scene_cb);
-    }
-  }
-  context->GSGetShader(&saved_gs, nullptr, nullptr);
-  context->PSGetShader(&saved_ps, nullptr, nullptr);
-  ID3D11Buffer* saved_shadow_cb = nullptr;
-  UINT saved_shadow_first = 0u;
-  UINT saved_shadow_count = 0u;
-  const int32_t shadow_slot = shadow ? shadow_cb_slot : -1;
-  if (shadow && shadow_slot >= 0) {
-    if (context1 != nullptr) {
-      context1->VSGetConstantBuffers1(static_cast<UINT>(shadow_slot), 1u, &saved_shadow_cb, &saved_shadow_first,
-                                      &saved_shadow_count);
+
+    if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&context1)))) {
+      context1->GSGetConstantBuffers1(0u, 14u, gs_cb.data(), gs_first.data(), gs_count.data());
+      if (save_ps_cb0) {
+        context1->PSGetConstantBuffers1(0u, 1u, &ps_cb0, &ps_cb0_first, &ps_cb0_count);
+      }
+      if (save_ps_cb9) {
+        context1->PSGetConstantBuffers1(9u, 1u, &ps_cb9, &ps_cb9_first, &ps_cb9_count);
+      }
+      if (save_ps_cb11) {
+        context1->PSGetConstantBuffers1(11u, 1u, &ps_cb11, &ps_cb11_first, &ps_cb11_count);
+      }
     } else {
-      context->VSGetConstantBuffers(static_cast<UINT>(shadow_slot), 1u, &saved_shadow_cb);
+      context->GSGetConstantBuffers(0u, 14u, gs_cb.data());
+      if (save_ps_cb0) {
+        context->PSGetConstantBuffers(0u, 1u, &ps_cb0);
+      }
+      if (save_ps_cb9) {
+        context->PSGetConstantBuffers(9u, 1u, &ps_cb9);
+      }
+      if (save_ps_cb11) {
+        context->PSGetConstantBuffers(11u, 1u, &ps_cb11);
+      }
+    }
+    context->GSGetShader(&gs, nullptr, nullptr);
+    context->PSGetShader(&ps, nullptr, nullptr);
+    if (shadow_slot >= 0) {
+      if (context1 != nullptr) {
+        context1->VSGetConstantBuffers1(static_cast<UINT>(shadow_slot), 1u, &shadow_cb, &shadow_first,
+                                        &shadow_count);
+      } else {
+        context->VSGetConstantBuffers(static_cast<UINT>(shadow_slot), 1u, &shadow_cb);
+      }
+    }
+    viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    context->RSGetViewports(&viewport_count, viewports.data());
+    scissor_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    context->RSGetScissorRects(&scissor_count, scissors.data());
+    context->RSGetState(&rasterizer);
+    context->OMGetDepthStencilState(&depth_state, &stencil_reference);
+    context->OMGetBlendState(&blend_state, blend_factor, &sample_mask);
+    if (save_ps_t3) {
+      context->PSGetShaderResources(3u, 1u, &ps_t3);
+    }
+    if (save_ps_t1) {
+      context->PSGetShaderResources(1u, 1u, &ps_t1);
     }
   }
-  std::array<D3D11_VIEWPORT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> saved_viewports = {};
-  UINT saved_viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-  context->RSGetViewports(&saved_viewport_count, saved_viewports.data());
-  std::array<D3D11_RECT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> saved_scissors = {};
-  UINT saved_scissor_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-  context->RSGetScissorRects(&saved_scissor_count, saved_scissors.data());
-  ID3D11RasterizerState* saved_rasterizer = nullptr;
-  context->RSGetState(&saved_rasterizer);
-  ID3D11DepthStencilState* saved_depth_state = nullptr;
-  UINT saved_stencil_reference = 0u;
-  context->OMGetDepthStencilState(&saved_depth_state, &saved_stencil_reference);
-  ID3D11BlendState* saved_blend_state = nullptr;
-  FLOAT saved_blend_factor[4] = {};
-  UINT saved_sample_mask = 0u;
-  context->OMGetBlendState(&saved_blend_state, saved_blend_factor, &saved_sample_mask);
+
+  void Restore() {
+    if (!saved || context == nullptr) return;
+    saved = false;
+
+    context->OMSetDepthStencilState(depth_state, stencil_reference);
+    context->OMSetBlendState(blend_state, blend_factor, sample_mask);
+    context->RSSetState(rasterizer);
+    context->RSSetScissorRects(scissor_count, scissors.data());
+    context->RSSetViewports(viewport_count, viewports.data());
+    // D3D11 requires OM UAV slots to start at or above the RTV count, so the saved views are restored at that offset.
+    const UINT saved_uav_slot = rtv_slot_count;
+    const UINT saved_uav_count = static_cast<UINT>(uavs.size()) - saved_uav_slot;
+    if (saved_uav_count == 0u) {
+      context->OMSetRenderTargets(rtv_slot_count, rtvs.data(), dsv);
+    } else {
+      context->OMSetRenderTargetsAndUnorderedAccessViews(rtv_slot_count, rtvs.data(), dsv,
+                                                         saved_uav_slot, saved_uav_count,
+                                                         uavs.data() + saved_uav_slot, nullptr);
+    }
+    context->PSSetShader(ps, nullptr, 0u);
+    context->GSSetShader(gs, nullptr, 0u);
+    if (context1 != nullptr) {
+      context1->GSSetConstantBuffers1(0u, 14u, gs_cb.data(), gs_first.data(), gs_count.data());
+      const auto restore_ps_cb = [&](UINT slot, ID3D11Buffer* buf, UINT first, UINT count) {
+        if (buf == nullptr || (first == 0u && count == 4096u)) {
+          context->PSSetConstantBuffers(slot, 1u, &buf);
+        } else {
+          context1->PSSetConstantBuffers1(slot, 1u, &buf, &first, &count);
+        }
+      };
+      if (save_ps_cb0) restore_ps_cb(0u, ps_cb0, ps_cb0_first, ps_cb0_count);
+      if (save_ps_cb9) restore_ps_cb(9u, ps_cb9, ps_cb9_first, ps_cb9_count);
+      if (save_ps_cb11) restore_ps_cb(11u, ps_cb11, ps_cb11_first, ps_cb11_count);
+      if (shadow_slot >= 0) {
+        if (shadow_cb == nullptr || (shadow_first == 0u && shadow_count == 4096u)) {
+          context->VSSetConstantBuffers(static_cast<UINT>(shadow_slot), 1u, &shadow_cb);
+        } else {
+          context1->VSSetConstantBuffers1(static_cast<UINT>(shadow_slot), 1u, &shadow_cb, &shadow_first,
+                                          &shadow_count);
+        }
+      }
+      context1->Release();
+      context1 = nullptr;
+    } else {
+      context->GSSetConstantBuffers(0u, 14u, gs_cb.data());
+      if (save_ps_cb0) context->PSSetConstantBuffers(0u, 1u, &ps_cb0);
+      if (save_ps_cb9) context->PSSetConstantBuffers(9u, 1u, &ps_cb9);
+      if (save_ps_cb11) context->PSSetConstantBuffers(11u, 1u, &ps_cb11);
+      if (shadow_slot >= 0) {
+        context->VSSetConstantBuffers(static_cast<UINT>(shadow_slot), 1u, &shadow_cb);
+      }
+    }
+    if (save_ps_t1) {
+      context->PSSetShaderResources(1u, 1u, &ps_t1);
+      if (ps_t1 != nullptr) {
+        ps_t1->Release();
+        ps_t1 = nullptr;
+      }
+    }
+    if (save_ps_t3) {
+      context->PSSetShaderResources(3u, 1u, &ps_t3);
+      if (ps_t3 != nullptr) {
+        ps_t3->Release();
+        ps_t3 = nullptr;
+      }
+    }
+    if (shadow_cb != nullptr) { shadow_cb->Release(); shadow_cb = nullptr; }
+    if (ps_cb0 != nullptr) { ps_cb0->Release(); ps_cb0 = nullptr; }
+    if (ps_cb9 != nullptr) { ps_cb9->Release(); ps_cb9 = nullptr; }
+    if (ps_cb11 != nullptr) { ps_cb11->Release(); ps_cb11 = nullptr; }
+    for (auto*& buffer : gs_cb) {
+      if (buffer != nullptr) { buffer->Release(); buffer = nullptr; }
+    }
+    if (ps != nullptr) { ps->Release(); ps = nullptr; }
+    if (gs != nullptr) { gs->Release(); gs = nullptr; }
+    if (rasterizer != nullptr) { rasterizer->Release(); rasterizer = nullptr; }
+    if (depth_state != nullptr) { depth_state->Release(); depth_state = nullptr; }
+    if (blend_state != nullptr) { blend_state->Release(); blend_state = nullptr; }
+    for (auto*& uav : uavs) {
+      if (uav != nullptr) { uav->Release(); uav = nullptr; }
+    }
+    for (auto*& rtv : rtvs) {
+      if (rtv != nullptr) { rtv->Release(); rtv = nullptr; }
+    }
+    if (dsv != nullptr) { dsv->Release(); dsv = nullptr; }
+    context = nullptr;
+  }
+};
+
+inline void IssueReplayDrawWithState(ID3D11DeviceContext* context, const internal::DrawCall& call, bool shadow,
+                                     int32_t shadow_cb_slot, ID3D11Buffer* scene_cb, const WrvReplayDraw& draw,
+                                     const SavedReplayPipelineState& saved_state) {
+  WrvBackendState& state = g_backend;
+  const int32_t shadow_slot = shadow ? shadow_cb_slot : -1;
 
   const D3D11_VIEWPORT voxel_viewport = {
       .TopLeftX = 0.f,
@@ -3524,20 +3666,16 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
   if (draw.bind_ps_scene_cb) {
     context->PSSetConstantBuffers(0u, 1u, &draw.ps_scene_cb);
   }
-  ID3D11ShaderResourceView* saved_ps_lamp_srv = nullptr;
   if (draw.ps_lamp_srv != nullptr) {
-    context->PSGetShaderResources(3u, 1u, &saved_ps_lamp_srv);
     context->PSSetShaderResources(3u, 1u, &draw.ps_lamp_srv);
   }
-  bool clear_ps_tex1 = false;
-  ID3D11ShaderResourceView* saved_ps_t1 = nullptr;
   if (draw.pixel_shader == state.probe_ps) {
-    context->PSGetShaderResources(1u, 1u, &saved_ps_t1);
+    bool clear_ps_tex1 = false;
     if (!draw.keep_ps_tex1) {
       clear_ps_tex1 = true;
-    } else if (saved_ps_t1 != nullptr) {
+    } else if (saved_state.ps_t1 != nullptr) {
       D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
-      saved_ps_t1->GetDesc(&view_desc);
+      saved_state.ps_t1->GetDesc(&view_desc);
       if (view_desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D
           || !static_cache::IsColourOverlayFormat(view_desc.Format)) {
         clear_ps_tex1 = true;
@@ -3546,9 +3684,6 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
     if (clear_ps_tex1) {
       ID3D11ShaderResourceView* const null_srv = nullptr;
       context->PSSetShaderResources(1u, 1u, &null_srv);
-    } else if (saved_ps_t1 != nullptr) {
-      saved_ps_t1->Release();
-      saved_ps_t1 = nullptr;
     }
   }
   if (!shadow && scene_cb != nullptr) {
@@ -3642,100 +3777,20 @@ inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawC
   } else {
     context->DrawInstanced(call.count, call.instance_count, call.first, call.first_instance);
   }
+}
 
-  context->OMSetDepthStencilState(saved_depth_state, saved_stencil_reference);
-  context->OMSetBlendState(saved_blend_state, saved_blend_factor, saved_sample_mask);
-  context->RSSetState(saved_rasterizer);
-  context->RSSetScissorRects(saved_scissor_count, saved_scissors.data());
-  context->RSSetViewports(saved_viewport_count, saved_viewports.data());
-  // D3D11 requires OM UAV slots to start at or above the RTV count, so the saved views are restored at that offset.
-  const UINT saved_uav_slot = saved_rtv_slot_count;
-  const UINT saved_uav_count = static_cast<UINT>(saved_uavs.size()) - saved_uav_slot;
-  if (saved_uav_count == 0u) {
-    context->OMSetRenderTargets(saved_rtv_slot_count, saved_rtvs.data(), saved_dsv);
-  } else {
-    context->OMSetRenderTargetsAndUnorderedAccessViews(saved_rtv_slot_count, saved_rtvs.data(), saved_dsv,
-                                                       saved_uav_slot, saved_uav_count,
-                                                       saved_uavs.data() + saved_uav_slot, nullptr);
-  }
-  context->PSSetShader(saved_ps, nullptr, 0u);
-  context->GSSetShader(saved_gs, nullptr, 0u);
-  if (context1 != nullptr) {
-    context1->GSSetConstantBuffers1(0u, 14u, saved_gs_cb.data(), saved_gs_first.data(), saved_gs_count.data());
-    if (saved_ps_constant == nullptr || (saved_ps_constant_first == 0u && saved_ps_constant_count == 4096u)) {
-      context->PSSetConstantBuffers(draw.constants_slot, 1u, &saved_ps_constant);
-    } else {
-      context1->PSSetConstantBuffers1(draw.constants_slot, 1u, &saved_ps_constant, &saved_ps_constant_first,
-                                      &saved_ps_constant_count);
-    }
-    if (draw.ps_clipmap_cb != nullptr) {
-      if (saved_ps_clipmap_cb == nullptr || (saved_ps_clipmap_first == 0u && saved_ps_clipmap_count == 4096u)) {
-        context->PSSetConstantBuffers(11u, 1u, &saved_ps_clipmap_cb);
-      } else {
-        context1->PSSetConstantBuffers1(11u, 1u, &saved_ps_clipmap_cb, &saved_ps_clipmap_first,
-                                        &saved_ps_clipmap_count);
-      }
-    }
-    if (draw.bind_ps_scene_cb) {
-      if (saved_ps_scene_cb == nullptr || (saved_ps_scene_first == 0u && saved_ps_scene_count == 4096u)) {
-        context->PSSetConstantBuffers(0u, 1u, &saved_ps_scene_cb);
-      } else {
-        context1->PSSetConstantBuffers1(0u, 1u, &saved_ps_scene_cb, &saved_ps_scene_first, &saved_ps_scene_count);
-      }
-    }
-    if (shadow && shadow_slot >= 0) {
-      if (saved_shadow_cb == nullptr || (saved_shadow_first == 0u && saved_shadow_count == 4096u)) {
-        context->VSSetConstantBuffers(static_cast<UINT>(shadow_slot), 1u, &saved_shadow_cb);
-      } else {
-        context1->VSSetConstantBuffers1(static_cast<UINT>(shadow_slot), 1u, &saved_shadow_cb, &saved_shadow_first,
-                                        &saved_shadow_count);
-      }
-    }
-    context1->Release();
-  } else {
-    context->GSSetConstantBuffers(0u, 14u, saved_gs_cb.data());
-    context->PSSetConstantBuffers(draw.constants_slot, 1u, &saved_ps_constant);
-    if (draw.ps_clipmap_cb != nullptr) {
-      context->PSSetConstantBuffers(11u, 1u, &saved_ps_clipmap_cb);
-    }
-    if (draw.bind_ps_scene_cb) {
-      context->PSSetConstantBuffers(0u, 1u, &saved_ps_scene_cb);
-    }
-    if (shadow && shadow_slot >= 0) {
-      context->VSSetConstantBuffers(static_cast<UINT>(shadow_slot), 1u, &saved_shadow_cb);
-    }
-  }
-  if (clear_ps_tex1) {
-    context->PSSetShaderResources(1u, 1u, &saved_ps_t1);
-    if (saved_ps_t1 != nullptr) {
-      saved_ps_t1->Release();
-    }
-  }
-  if (draw.ps_lamp_srv != nullptr) {
-    context->PSSetShaderResources(3u, 1u, &saved_ps_lamp_srv);
-    if (saved_ps_lamp_srv != nullptr) {
-      saved_ps_lamp_srv->Release();
-    }
-  }
-  if (saved_shadow_cb != nullptr) saved_shadow_cb->Release();
-  if (saved_ps_scene_cb != nullptr) saved_ps_scene_cb->Release();
-  if (saved_ps_clipmap_cb != nullptr) saved_ps_clipmap_cb->Release();
-  if (saved_ps_constant != nullptr) saved_ps_constant->Release();
-  for (auto* buffer : saved_gs_cb) {
-    if (buffer != nullptr) buffer->Release();
-  }
-  if (saved_ps != nullptr) saved_ps->Release();
-  if (saved_gs != nullptr) saved_gs->Release();
-  if (saved_rasterizer != nullptr) saved_rasterizer->Release();
-  if (saved_depth_state != nullptr) saved_depth_state->Release();
-  if (saved_blend_state != nullptr) saved_blend_state->Release();
-  for (auto* uav : saved_uavs) {
-    if (uav != nullptr) uav->Release();
-  }
-  for (auto* rtv : saved_rtvs) {
-    if (rtv != nullptr) rtv->Release();
-  }
-  if (saved_dsv != nullptr) saved_dsv->Release();
+inline void ReplayStaticDraw(ID3D11DeviceContext* context, const internal::DrawCall& call, bool shadow,
+                             int32_t shadow_cb_slot, ID3D11Buffer* scene_cb, const WrvReplayDraw& draw) {
+  WrvBackendState& state = g_backend;
+  SavedReplayPipelineState saved_state;
+  saved_state.Save(context, shadow, shadow_cb_slot,
+                   draw.bind_ps_scene_cb,
+                   draw.constants_slot == 9u,
+                   draw.constants_slot == 11u || draw.ps_clipmap_cb != nullptr,
+                   draw.ps_lamp_srv != nullptr,
+                   draw.pixel_shader == state.probe_ps);
+  IssueReplayDrawWithState(context, call, shadow, shadow_cb_slot, scene_cb, draw, saved_state);
+  saved_state.Restore();
 }
 
 // ---------------------------------------------------------------- lamp cache
@@ -6302,8 +6357,15 @@ inline ID3D11ShaderResourceView* GetGlobalT17ProbeCubeSrv() {
 // One static caster replayed into the probe the frame is targeting. Admission and the key are the voxelizer's, so a draw
 // the clipmap accepted is the draw the probe accepts; M2.6's AO foliage exclusion is not applied, because it exists to keep
 // leaves out of the AO volume the probe does not feed.
+struct PendingStaticCacheCapture {
+  bool requested = false;
+  uint64_t key = 0u;
+  int32_t uv_slot = -1;
+};
+
 inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawCall& call, const WrvIaBuffers& ia,
-                             const internal::VertexShaderInfo& vertex, bool shadow, bool ps_has_tex1) {
+                             const internal::VertexShaderInfo& vertex, bool shadow, bool ps_has_tex1,
+                             SavedReplayPipelineState* shared_saved_state = nullptr) {
   WrvBackendState& state = g_backend;
   if (!falcom_capture::CurrentFrameDemand().need_refl_probe) return;
   if (state.probe_tex[0] == nullptr || state.probe_ps == nullptr || state.probe_cb == nullptr) return;
@@ -6376,7 +6438,15 @@ inline void CaptureProbeDraw(ID3D11DeviceContext* context, const internal::DrawC
       .allow_unculled = state.probe_fill_active,
       .size = state.probe_resolution,
   };
-  ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, probe_draw);
+  if (shared_saved_state != nullptr) {
+    shared_saved_state->Save(context, shadow, vertex.shadow_cb_slot,
+                             /*need_ps_cb0=*/true, /*need_ps_cb9=*/true, /*need_ps_cb11=*/true,
+                             /*need_ps_t3=*/state.lamp_srv != nullptr, /*need_ps_t1=*/true);
+    IssueReplayDrawWithState(context, call, shadow, vertex.shadow_cb_slot, scene_cb, probe_draw,
+                             *shared_saved_state);
+  } else {
+    ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, probe_draw);
+  }
   PassEnd(context, profiler::WrvGpuRow::REFL_PROBE_CAPTURE);
   if (scene_cb != nullptr) scene_cb->Release();
 
@@ -6813,7 +6883,10 @@ inline void UpdateReflectionProbe(ID3D11Device* device, ID3D11DeviceContext* con
 }
 
 inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::DrawCall& call, const WrvIaBuffers& ia,
-                              const internal::VertexShaderInfo& vertex, bool shadow, bool ps_has_tex1) {
+                              const internal::VertexShaderInfo& vertex, bool shadow, bool ps_has_tex1,
+                              SavedReplayPipelineState* shared_saved_state = nullptr,
+                              bool reserve_probe_slots = false,
+                              PendingStaticCacheCapture* pending_static_cache = nullptr) {
   WrvBackendState& state = g_backend;
   // Only rigid casters are voxelized: skinned, wind and animated geometry is re-issued from a stale pose and bakes a
   // permanent trail, so it must never enter the static cache.
@@ -6903,23 +6976,40 @@ inline void CaptureStaticDraw(ID3D11DeviceContext* context, const internal::Draw
       .allow_unculled = state.recapture_wave_active && state.recapture_burst,
       .size = std::max(state.grid[0], state.grid[2]),
   };
-  ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, voxelize_draw);
+  if (shared_saved_state != nullptr) {
+    shared_saved_state->Save(context, shadow, vertex.shadow_cb_slot,
+                             /*need_ps_cb0=*/reserve_probe_slots,
+                             /*need_ps_cb9=*/reserve_probe_slots,
+                             /*need_ps_cb11=*/true,
+                             /*need_ps_t3=*/reserve_probe_slots && state.lamp_srv != nullptr,
+                             /*need_ps_t1=*/reserve_probe_slots);
+    IssueReplayDrawWithState(context, call, shadow, vertex.shadow_cb_slot, scene_cb, voxelize_draw,
+                             *shared_saved_state);
+  } else {
+    ReplayStaticDraw(context, call, shadow, vertex.shadow_cb_slot, scene_cb, voxelize_draw);
+  }
   PassEnd(context, voxelize_row);
   if (!call.indirect && falcom_capture::CurrentFrameDemand().need_static_cache
       && state.static_cache_frame_captures < 4u) {
-    ID3D11Device* cache_device = nullptr;
-    context->GetDevice(&cache_device);
-    if (cache_device != nullptr) {
-      const uint32_t max_entries = static_cast<uint32_t>(std::clamp(
-          std::lround(std::isfinite(g_wrv_static_mesh_cache_max) ? g_wrv_static_mesh_cache_max : 512.f), 64L, 2048L));
-      const int32_t uv_slot =
-          (!shadow && vertex.texcoord0_reg >= 1 && vertex.texcoord0_reg <= 6) ? (vertex.texcoord0_reg - 1) : -1;
-      static_cache::CaptureDraw(cache_device, context, state.frame_index, key, call.indexed, call.count,
-                                call.instance_count, call.first, static_cast<int32_t>(call.vertex_offset),
-                                call.first_instance, shadow, vertex.scene_cb_slot, vertex.shadow_cb_slot, max_entries,
-                                state.static_cache_copy_cs, uv_slot, ps_has_tex1);
-      state.static_cache_frame_captures += 1u;
-      cache_device->Release();
+    const int32_t uv_slot =
+        (!shadow && vertex.texcoord0_reg >= 1 && vertex.texcoord0_reg <= 6) ? (vertex.texcoord0_reg - 1) : -1;
+    if (pending_static_cache != nullptr && shared_saved_state != nullptr) {
+      pending_static_cache->requested = true;
+      pending_static_cache->key = key;
+      pending_static_cache->uv_slot = uv_slot;
+    } else {
+      ID3D11Device* cache_device = nullptr;
+      context->GetDevice(&cache_device);
+      if (cache_device != nullptr) {
+        const uint32_t max_entries = static_cast<uint32_t>(std::clamp(
+            std::lround(std::isfinite(g_wrv_static_mesh_cache_max) ? g_wrv_static_mesh_cache_max : 512.f), 64L, 2048L));
+        static_cache::CaptureDraw(cache_device, context, state.frame_index, key, call.indexed, call.count,
+                                  call.instance_count, call.first, static_cast<int32_t>(call.vertex_offset),
+                                  call.first_instance, shadow, vertex.scene_cb_slot, vertex.shadow_cb_slot, max_entries,
+                                  state.static_cache_copy_cs, uv_slot, ps_has_tex1);
+        state.static_cache_frame_captures += 1u;
+        cache_device->Release();
+      }
     }
   }
   if (scene_cb != nullptr) scene_cb->Release();
@@ -8858,7 +8948,9 @@ inline void FlushPendingForwardGlassIfRead(reshade::api::command_list* cmd_list,
   g_forward.lod_transparent_clear_frame = std::numeric_limits<uint64_t>::max();
 }
 
-inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal::DrawCall& call) {
+inline void ObserveWrvDraw(falcom_capture::ObservedDraw* observed, const internal::DrawCall& call) {
+  if (observed == nullptr || observed->cmd_list == nullptr) return;
+  auto* cmd_list = observed->cmd_list;
   const uint32_t tier = DesiredTier();
   WrvBackendState& state = g_backend;
   if (tier == 0u) {
@@ -9086,19 +9178,16 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
   EnsureDebugTarget(device, context, RequestedDebugView() != 0u);
   device->Release();
 
-  uint32_t ps_hash = renodx::utils::state::GetCurrentShaderHash(cmd_list, reshade::api::pipeline_stage::pixel_shader);
+  const uint32_t ps_hash = observed->EnsurePixelShaderHash();
   if (IsSupportedLightingHash(g_game_profile, ps_hash)) {
     // The lighting draw is the only consumer of t51/t53, and the passes run from its own draw hook (OnLightingDraw),
     // after this call has refreshed the frame state and resources they need.
     return;
   }
 
-  uint64_t vertex_pipeline = 0u;
-  uint64_t pixel_pipeline = 0u;
-  if (auto* shader_state = renodx::utils::shader::GetCurrentState(cmd_list); shader_state != nullptr) {
-    vertex_pipeline = shader_state->stage_states[renodx::utils::shader::VERTEX_INDEX].pipeline.handle;
-    pixel_pipeline = shader_state->stage_states[renodx::utils::shader::PIXEL_INDEX].pipeline.handle;
-  }
+  observed->EnsureShaderPipelines();
+  const uint64_t vertex_pipeline = observed->vertex_pipeline;
+  const uint64_t pixel_pipeline = observed->pixel_pipeline;
   internal::VertexShaderInfo vertex = {};
   internal::PixelShaderInfo pixel = {};
   bool pixel_known = false;
@@ -9113,13 +9202,10 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     }
   }
 
-  std::array<ID3D11RenderTargetView*, 8> rtvs = {};
-  ID3D11DepthStencilView* dsv = nullptr;
-  context->OMGetRenderTargets(static_cast<UINT>(rtvs.size()), rtvs.data(), &dsv);
-  uint32_t rtv_count = 0u;
-  for (auto* rtv : rtvs) {
-    if (rtv != nullptr) rtv_count += 1u;
-  }
+  observed->EnsureRenderTargets();
+  const auto& rtvs = observed->rtvs;
+  ID3D11DepthStencilView* dsv = observed->dsv;
+  const uint32_t rtv_count = observed->rtv_count;
 
   // M3.24p: Kai's half-res forward water Pass 1 (indexed, before any water SSR trace) is reissued with one WRV pixel
   // shader that computes the procedural wave normal Pass 1 discards, into the half-res wave normal texture
@@ -9263,24 +9349,15 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
       && !g_foliage_pixel_shaders.empty() && g_foliage_pixel_shaders.contains(ps_hash);
   const bool learn = camera_gbuffer && single_draw;
   const bool capturable = (shadow || gbuffer) && single_draw;
-  // The one IA read serves both the learner and the capture key, so a draw never pays for these getters twice.
+  // The one IA read serves the learner, the capture key and any other consumer of ObservedDraw.
   WrvIaBuffers ia = {};
   if (learn || capturable) {
-    ID3D11Buffer* vb = nullptr;
-    UINT vb_stride = 0u;
-    UINT vb_offset = 0u;
-    context->IAGetVertexBuffers(0u, 1u, &vb, &vb_stride, &vb_offset);
-    ia.vertex = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vb));
-    ia.vertex_stride = vb_stride;
-    ia.vertex_offset = vb_offset;
-    if (vb != nullptr) vb->Release();
-    if (call.indexed) {
-      ID3D11Buffer* ib = nullptr;
-      DXGI_FORMAT ib_format = DXGI_FORMAT_UNKNOWN;
-      context->IAGetIndexBuffer(&ib, &ib_format, &ia.index_offset);
-      ia.index = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ib));
-      if (ib != nullptr) ib->Release();
-    }
+    observed->EnsureIaBuffers();
+    ia.vertex = observed->vertex_buffer;
+    ia.vertex_stride = observed->vertex_stride;
+    ia.vertex_offset = observed->vertex_offset;
+    ia.index = observed->index_buffer;
+    ia.index_offset = observed->index_offset;
   }
   const uint64_t ia_pair = falcom_extended_shadows::MixKey64(ia.vertex, ia.index);
   if (learn) {
@@ -9318,13 +9395,36 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     state.frame_foliage_skipped_shadow += 1u;
   }
   const falcom_capture::FrameDemand frame_demand = falcom_capture::CurrentFrameDemand();
-  if (capture && frame_demand.need_voxels) {
-    CaptureStaticDraw(context, call, ia, vertex, shadow, pixel_known && pixel.has_tex1);
-  }
-  // M3.22/M5: match the voxelizer's foliage exclusion so alpha-tested foliage/billboard quads without alpha-discard
-  // do not rasterize as solid opaque rectangles in the reflection probe.
-  if (capture && frame_demand.need_refl_probe) {
-    CaptureProbeDraw(context, call, ia, vertex, shadow, pixel_known && pixel.has_tex1);
+  if (capture && (frame_demand.need_voxels || frame_demand.need_refl_probe)) {
+    SavedReplayPipelineState shared_saved_state;
+    PendingStaticCacheCapture pending_static_cache;
+    if (frame_demand.need_voxels) {
+      CaptureStaticDraw(context, call, ia, vertex, shadow, pixel_known && pixel.has_tex1,
+                        &shared_saved_state, frame_demand.need_refl_probe, &pending_static_cache);
+    }
+    // M3.22/M5: match the voxelizer's foliage exclusion so alpha-tested foliage/billboard quads without alpha-discard
+    // do not rasterize as solid opaque rectangles in the reflection probe.
+    if (frame_demand.need_refl_probe) {
+      CaptureProbeDraw(context, call, ia, vertex, shadow, pixel_known && pixel.has_tex1,
+                       &shared_saved_state);
+    }
+    // Restore the game's pipeline state once after both replays so static_cache::CaptureDraw sees original bindings.
+    shared_saved_state.Restore();
+    if (pending_static_cache.requested) {
+      ID3D11Device* cache_device = nullptr;
+      context->GetDevice(&cache_device);
+      if (cache_device != nullptr) {
+        const uint32_t max_entries = static_cast<uint32_t>(std::clamp(
+            std::lround(std::isfinite(g_wrv_static_mesh_cache_max) ? g_wrv_static_mesh_cache_max : 512.f), 64L, 2048L));
+        static_cache::CaptureDraw(cache_device, context, state.frame_index, pending_static_cache.key, call.indexed,
+                                  call.count, call.instance_count, call.first, static_cast<int32_t>(call.vertex_offset),
+                                  call.first_instance, shadow, vertex.scene_cb_slot, vertex.shadow_cb_slot, max_entries,
+                                  state.static_cache_copy_cs, pending_static_cache.uv_slot,
+                                  pixel_known && pixel.has_tex1);
+        state.static_cache_frame_captures += 1u;
+        cache_device->Release();
+      }
+    }
   }
   if (frame_demand.need_voxels && state.recapture_wave_active && frame_demand.need_static_cache
       && state.frame_reissues < 16u
@@ -9394,10 +9494,7 @@ inline void ObserveWrvDraw(reshade::api::command_list* cmd_list, const internal:
     }
   }
 
-  for (auto* rtv : rtvs) {
-    if (rtv != nullptr) rtv->Release();
-  }
-  if (dsv != nullptr) dsv->Release();
+  // rtvs and dsv are owned and released by falcom_capture::ObservedDraw.
 }
 
 inline void PollOctantReadback(ID3D11DeviceContext* context) {
@@ -9686,38 +9783,21 @@ inline void PublishRuntimeStats() {
 
 // ---------------------------------------------------------------- public callbacks
 
-inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t vertex_count, uint32_t instance_count,
-                   uint32_t first_vertex, uint32_t first_instance) {
-  internal::DrawCall call = {.count = vertex_count, .instance_count = instance_count, .first = first_vertex,
-                             .first_instance = first_instance};
-  ObserveWrvDraw(cmd_list, call);
-  return false;
-}
-
-inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_count, uint32_t instance_count,
-                          uint32_t first_index, int32_t vertex_offset, uint32_t first_instance) {
-  internal::DrawCall call = {.indexed = true, .count = index_count, .instance_count = instance_count,
-                             .first = first_index, .vertex_offset = static_cast<uint32_t>(vertex_offset),
-                             .first_instance = first_instance};
-  ObserveWrvDraw(cmd_list, call);
-  return false;
-}
-
-inline bool OnDrawOrDispatchIndirect(reshade::api::command_list* cmd_list, reshade::api::indirect_command type,
-                                     reshade::api::resource buffer, uint64_t offset, uint32_t draw_count,
-                                     uint32_t stride) {
-  (void)stride;
-  if (type == reshade::api::indirect_command::draw || type == reshade::api::indirect_command::draw_indexed) {
-    internal::DrawCall call = {
-        .indexed = type == reshade::api::indirect_command::draw_indexed,
-        .indirect = true,
-        .arguments = reinterpret_cast<ID3D11Buffer*>(static_cast<uintptr_t>(buffer.handle)),  // NOLINT(performance-no-int-to-ptr)
-        .arguments_offset = static_cast<uint32_t>(offset),
-        .indirect_draw_count = draw_count,
-    };
-    ObserveWrvDraw(cmd_list, call);
-  }
-  return false;
+inline void OnObservedDraw(falcom_capture::ObservedDraw* observed) {
+  if (observed == nullptr) return;
+  const auto& call = observed->call;
+  ObserveWrvDraw(observed, internal::DrawCall{
+                               .indexed = call.IsIndexed(),
+                               .indirect = call.IsIndirect(),
+                               .count = call.count,
+                               .instance_count = call.instance_count,
+                               .first = call.first,
+                               .vertex_offset = static_cast<uint32_t>(call.vertex_offset),
+                               .first_instance = call.first_instance,
+                               .arguments = call.arguments,
+                               .arguments_offset = call.arguments_offset,
+                               .indirect_draw_count = call.indirect_draw_count,
+                           });
 }
 
 inline bool OnDispatch(reshade::api::command_list* cmd_list, uint32_t gx, uint32_t gy, uint32_t gz) {
