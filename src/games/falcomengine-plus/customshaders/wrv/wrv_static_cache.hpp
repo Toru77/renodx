@@ -57,6 +57,7 @@ struct StaticMeshEntry {
   bool from_shadow = false;
   int32_t scene_cb_slot = -1;
   int32_t shadow_cb_slot = -1;
+  int32_t uv_slot = -1;
   uint64_t last_seen_frame = 0u;
   uint64_t last_probe_gen = 0u;
   uint64_t last_voxel_epoch = 0u;
@@ -124,7 +125,7 @@ struct EntryDeleter {
 inline bool CaptureDraw(ID3D11Device* device, ID3D11DeviceContext* ctx, uint64_t frame, uint64_t key, bool indexed,
                         uint32_t count, uint32_t instance_count, uint32_t first, int32_t vertex_offset,
                         uint32_t first_instance, bool from_shadow, int32_t scene_cb_slot, int32_t shadow_cb_slot,
-                        uint32_t max_entries, ID3D11ComputeShader* copy_cs = nullptr) {
+                        uint32_t max_entries, ID3D11ComputeShader* copy_cs = nullptr, int32_t uv_slot = -1) {
   if (device == nullptr || ctx == nullptr || instance_count > 1u) return false;
   const uint32_t clamped_max_entries = std::clamp(max_entries, 64u, 2048u);
   {
@@ -150,6 +151,7 @@ inline bool CaptureDraw(ID3D11Device* device, ID3D11DeviceContext* ctx, uint64_t
   entry->from_shadow = from_shadow;
   entry->scene_cb_slot = scene_cb_slot;
   entry->shadow_cb_slot = shadow_cb_slot;
+  entry->uv_slot = uv_slot;
   entry->last_seen_frame = frame;
 
   const auto track_resource = [&entry](uint64_t handle) {
