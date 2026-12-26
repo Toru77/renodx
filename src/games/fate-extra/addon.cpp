@@ -103,6 +103,7 @@
 #include "./scene_stats.hpp"
 #include "./script_stats.hpp"
 #include "./slow_work_stats.hpp"
+#include "./smooth_cutscenes.hpp"
 #include "./update_stats.hpp"
 #endif
 
@@ -410,6 +411,32 @@ renodx::utils::settings::Settings settings = {
                  && options::raw_mouse != 0.f;
         },
     },
+#ifdef FATE_EXTRA_TRACY
+    new renodx::utils::settings::Setting{
+        .key = "SmoothCutscenes",
+        .binding = &options::smooth_cutscenes,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Smooth Cutscenes",
+        .section = "Camera",
+        .tooltip = "Interpolates stepped Sequencer camera/transform keys and skeletal animation holds in cutscenes.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::smooth_cutscenes::state.installed; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "LoopCutscene",
+        .binding = &options::loop_cutscene,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "Loop Cutscene",
+        .section = "Camera",
+        .tooltip = "Loops the active Level Sequence cutscene for A/B testing.",
+        .labels = {"Off", "On"},
+        .is_visible = []() { return fate_extra::smooth_cutscenes::state.installed; },
+    },
+#endif
     new renodx::utils::settings::Setting{
         .key = "TurboBattle",
         .binding = &options::turbo_battle,
@@ -1465,6 +1492,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::cleanup_stats::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::crowd_move_stats::OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::crowd_move_stats::OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::smooth_cutscenes::OnInitDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::smooth_cutscenes::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::frame_images::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_images::OnDestroySwapchain);
 #endif
@@ -1807,6 +1836,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::cleanup_stats::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::crowd_move_stats::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::crowd_move_stats::OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::smooth_cutscenes::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::smooth_cutscenes::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::frame_images::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_images::OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::init_resource>(fate_extra::profiling::OnInitResource);

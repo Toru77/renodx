@@ -40,6 +40,7 @@
 #include "./cleanup_stats.hpp"
 #include "./event_script_stats.hpp"
 #include "./event_scripts.hpp"
+#include "./smooth_cutscenes.hpp"
 #include "./update_stats.hpp"
 #endif
 
@@ -110,6 +111,7 @@ inline void __fastcall HookEngineTick(void* engine_loop) {
   cleanup_stats::OnGameTick();
   event_script_stats::OnGameTick();
   event_scripts::OnGameTick();
+  smooth_cutscenes::OnGameTick();
 #endif
 }
 
@@ -122,7 +124,11 @@ inline void OnInitDevice(reshade::api::device* device) {
       && !chromatic_aberration::state.installed && !film_grain::state.installed
       && !visible_characters::state.installed && !outline_fade::state.installed
       && !character_movement::state.installed && !raw_mouse::state.installed
-      && !turbo_battle::state.installed) {
+      && !turbo_battle::state.installed
+#ifdef FATE_EXTRA_TRACY
+      && !smooth_cutscenes::state.installed
+#endif
+  ) {
     static bool warned = false;
     if (!warned) {
       warned = true;
