@@ -5,7 +5,6 @@
 #include <Windows.h>
 
 #include <d3d11.h>
-#include <wrl/client.h>
 
 #include <array>
 #include <cassert>
@@ -13,9 +12,7 @@
 #include <cstdint>
 #include <format>
 #include <mutex>
-#include <span>
 #include <type_traits>
-#include <vector>
 
 #include <embed/shaders.h>
 #include <include/reshade.hpp>
@@ -29,8 +26,6 @@
 #include "../../../utils/dlss/frame_generation.hpp"
 #include "../../../utils/dlss/temporal.hpp"
 #include "../../../utils/render.hpp"
-#include "../../../utils/resource.hpp"
-#include "../../../utils/state.hpp"
 
 namespace batmanak::dlss::frame_generation {
 
@@ -46,14 +41,11 @@ enum class BridgeFailure : uint8_t {
   NONE = 0u,
   INVALID_INPUTS,
   TEMPORAL_INPUTS,
-  NATIVE_DEVICE,
-  DEPTH_SHADER,
+  DEPTH_SHADER = 4u,
   DEPTH_UAV,
-  MOTION_RESOURCE,
-  HUDLESS_INPUT,
+  HUDLESS_INPUT = 7u,
   CREATE_HUDLESS_OUTPUT,
-  RENDER_HUDLESS_OUTPUT,
-  UI_ALPHA_VIEW,
+  UI_ALPHA_VIEW = 10u,
 };
 
 struct BridgeStatus {
@@ -71,27 +63,18 @@ struct BridgeStatus {
 
 namespace internal {
 
-using Microsoft::WRL::ComPtr;
-
-struct HudlessOutput {
-  renodx::utils::render::RenderPass pass;
-  reshade::api::resource resource = {};
-  reshade::api::resource source = {};
-  uint32_t width = 0u;
-  uint32_t height = 0u;
-  uint64_t frame_index = UINT64_MAX;
-  bool ready = false;
-};
-
 struct TemporalBridge {
   std::mutex mutex;
   reshade::api::device* d3d11_device = nullptr;
   reshade::api::device* d3d12_device = nullptr;
   renodx::mods::dlss::D3D11TemporalInputs inputs;
   renodx::mods::streamline::UIComposition ui;
-  ComPtr<ID3D11UnorderedAccessView> depth_uav;
-  ComPtr<ID3D11ComputeShader> depth_shader;
-  HudlessOutput hudless;
+  reshade::api::resource_view depth_uav = {};
+  renodx::utils::render::RenderPass depth_pass;
+  reshade::api::resource hudless = {};
+  renodx::mods::streamline::Constants conversion = {};
+  uint64_t hudless_frame_index = UINT64_MAX;
+  bool hudless_ready = false;
   renodx::utils::dlss::temporal::FrameState temporal = {};
   BridgeStatus status;
   uint64_t first_resource_frame_index = UINT64_MAX;
@@ -158,28 +141,19 @@ inline void RecordFailureLocked(BridgeFailure failure) {
           .c_str());
 }
 
-inline void DestroyHudlessOutputLocked() {
-  auto& hudless = bridge.hudless;
-  if (bridge.d3d11_device != nullptr) {
-    hudless.pass.DestroyAll(bridge.d3d11_device);
-    if (hudless.resource.handle != 0u) {
-      renodx::utils::resource::UpdateResourceInfo(
-          hudless.resource,
-          [](renodx::utils::resource::ResourceInfo* info) {
-            info->destroyed = true;
-          });
-      bridge.d3d11_device->destroy_resource(hudless.resource);
-    }
-  }
-  hudless = {};
-  bridge.status.hudless_handoff_frame_index = UINT64_MAX;
-}
-
 inline bool TryDestroyResourcesLocked() {
   if (bridge.status.resources_ready && !renodx::mods::streamline::TryWaitForD3D11FrameInputRelease()) return false;
-  DestroyHudlessOutputLocked();
-  bridge.depth_uav.Reset();
-  bridge.depth_shader.Reset();
+  if (bridge.hudless.handle) bridge.d3d11_device->destroy_resource(bridge.hudless);
+  bridge.hudless = {};
+  bridge.hudless_ready = false;
+  bridge.hudless_frame_index = UINT64_MAX;
+  bridge.status.hudless_handoff_frame_index = UINT64_MAX;
+  if (bridge.depth_uav.handle) {
+    bridge.depth_pass.DestroyAll(bridge.d3d11_device);
+    bridge.depth_pass = {};
+    bridge.d3d11_device->destroy_resource_view(bridge.depth_uav);
+    bridge.depth_uav = {};
+  }
   bridge.ui.Destroy();
   bridge.inputs.ReleasePairs();
   bridge.ui = {};
@@ -189,112 +163,6 @@ inline bool TryDestroyResourcesLocked() {
   bridge.status.frame_ready = false;
   bridge.status.freshness_validated = false;
   bridge.status.frame_index = UINT64_MAX;
-  return true;
-}
-
-inline bool EnsureHudlessOutputLocked(
-    reshade::api::command_list* command_list,
-    reshade::api::resource source) {
-  if (command_list == nullptr || source.handle == 0u
-      || command_list->get_device() != bridge.d3d11_device
-      || bridge.d3d11_device == nullptr
-      || bridge.d3d11_device->get_api() != reshade::api::device_api::d3d11) {
-    RecordFailureLocked(BridgeFailure::HUDLESS_INPUT);
-    return false;
-  }
-  const auto source_desc = bridge.d3d11_device->get_resource_desc(source);
-  if (source_desc.type != reshade::api::resource_type::texture_2d
-      || source_desc.texture.width == 0u || source_desc.texture.height == 0u
-      || source_desc.texture.depth_or_layers != 1u
-      || source_desc.texture.levels != 1u || source_desc.texture.samples != 1u
-      || reshade::api::format_to_default_typed(
-             source_desc.texture.format,
-             0u)
-             != reshade::api::format::r16g16b16a16_float) {
-    RecordFailureLocked(BridgeFailure::HUDLESS_INPUT);
-    return false;
-  }
-
-  auto& hudless = bridge.hudless;
-  const bool output_changed = hudless.resource.handle == 0u
-                              || hudless.width != source_desc.texture.width
-                              || hudless.height != source_desc.texture.height;
-  const bool source_changed = hudless.source.handle != source.handle;
-  if (output_changed) {
-    DestroyHudlessOutputLocked();
-    reshade::api::resource_desc output_desc = {};
-    output_desc.type = reshade::api::resource_type::texture_2d;
-    output_desc.texture = {
-        source_desc.texture.width,
-        source_desc.texture.height,
-        1u,
-        1u,
-        reshade::api::format::r10g10b10a2_unorm,
-        1u,
-    };
-    output_desc.heap = reshade::api::memory_heap::gpu_only;
-    output_desc.usage = reshade::api::resource_usage::render_target
-                        | reshade::api::resource_usage::shader_resource
-                        | reshade::api::resource_usage::copy_source;
-    if (!bridge.d3d11_device->create_resource(
-            output_desc,
-            nullptr,
-            reshade::api::resource_usage::render_target,
-            &hudless.resource)) {
-      RecordFailureLocked(BridgeFailure::CREATE_HUDLESS_OUTPUT);
-      reshade::log::message(reshade::log::level::error,
-                            "Batman DLSS-G: required HUD-less output allocation failed.");
-      assert(false && "Required Batman HUD-less output allocation failed");
-      return false;
-    }
-    renodx::utils::resource::UpsertResourceInfo(
-        hudless.resource,
-        [&](renodx::utils::resource::ResourceInfo* info, bool inserted) {
-          (void)inserted;
-          *info = {
-              .device = bridge.d3d11_device,
-              .desc = output_desc,
-              .resource = hudless.resource,
-              .initial_state = reshade::api::resource_usage::render_target,
-          };
-        });
-    hudless.width = source_desc.texture.width;
-    hudless.height = source_desc.texture.height;
-  }
-
-  if (output_changed || source_changed) {
-    hudless.pass.DestroyAll(bridge.d3d11_device);
-    hudless.source = source;
-    hudless.pass.render_target_slots.resources = {hudless.resource};
-    hudless.pass.render_target_slots.view_descs = {
-        reshade::api::resource_view_desc(
-            reshade::api::resource_view_type::texture_2d,
-            reshade::api::format::r10g10b10a2_unorm,
-            0u,
-            1u,
-            0u,
-            1u),
-    };
-    hudless.pass.shader_resource_slots.resources = {source};
-    hudless.pass.shader_resource_slots.view_descs = {
-        reshade::api::resource_view_desc(
-            reshade::api::resource_view_type::texture_2d,
-            reshade::api::format::r16g16b16a16_float,
-            0u,
-            1u,
-            0u,
-            1u),
-    };
-    hudless.pass.pipeline_subobjects.vertex_shader =
-        __swap_chain_proxy_vertex_shader_dx11;
-    hudless.pass.pipeline_subobjects.pixel_shader =
-        __swap_chain_proxy_pixel_shader_dx11;
-    hudless.pass.render_target_load_op =
-        reshade::api::render_pass_load_op::discard;
-    hudless.pass.revert_state_after_render = true;
-    hudless.pass.use_render_pass = false;
-    hudless.pass.sampler_descs.emplace_back();
-  }
   return true;
 }
 
@@ -308,44 +176,32 @@ inline bool EnsureResourcesLocked(uint32_t width, uint32_t height) {
     return false;
   }
 
-  auto* native_device = reinterpret_cast<ID3D11Device*>(
-      static_cast<uintptr_t>(bridge.d3d11_device->get_native()));
-  auto* depth_resource = reinterpret_cast<ID3D11Resource*>(
-      static_cast<uintptr_t>(bridge.inputs.pairs[0].host_shared_resource.handle));
-  if (native_device == nullptr || depth_resource == nullptr) {
-    RecordFailureLocked(BridgeFailure::NATIVE_DEVICE);
-    reshade::log::message(reshade::log::level::error,
-                          "Batman DLSS-G: bridge resources require a native D3D11 device and depth resource.");
-    assert(false && "Bridge resources require a native D3D11 device and depth resource");
-    TryDestroyResourcesLocked();
-    return false;
-  }
-  const HRESULT depth_shader_result = native_device->CreateComputeShader(
-      __dlss_depth_extract.data(),
-      __dlss_depth_extract.size(),
-      nullptr,
-      &bridge.depth_shader);
-  if (FAILED(depth_shader_result)) {
-    RecordFailureLocked(BridgeFailure::DEPTH_SHADER);
-    reshade::log::message(reshade::log::level::error,
-                          std::format("Batman DLSS-G: depth extraction shader creation failed: hr={:#x}.",
-                                      static_cast<uint32_t>(depth_shader_result))
-                              .c_str());
-    assert(false && "Required Batman depth extraction shader creation failed");
-    TryDestroyResourcesLocked();
-    return false;
-  }
-  const HRESULT depth_uav_result = native_device->CreateUnorderedAccessView(
-      depth_resource,
-      nullptr,
-      &bridge.depth_uav);
-  if (FAILED(depth_uav_result)) {
+  if (!bridge.d3d11_device->create_resource_view(
+          bridge.inputs.pairs[0].host_shared_resource,
+          reshade::api::resource_usage::unordered_access,
+          reshade::api::resource_view_desc(reshade::api::format::r32_float),
+          &bridge.depth_uav)) {
     RecordFailureLocked(BridgeFailure::DEPTH_UAV);
-    reshade::log::message(reshade::log::level::error,
-                          std::format("Batman DLSS-G: depth UAV creation failed: hr={:#x}.",
-                                      static_cast<uint32_t>(depth_uav_result))
-                              .c_str());
+    reshade::log::message(reshade::log::level::error, "Batman DLSS-G: depth UAV creation failed.");
     assert(false && "Required Batman depth UAV creation failed");
+    TryDestroyResourcesLocked();
+    return false;
+  }
+  auto& pass = bridge.depth_pass;
+  pass.pipeline_subobjects.compute_shader = __dlss_depth_extract;
+  pass.shader_resource_slots.views.resize(1u);
+  pass.unordered_access_slots.views = {bridge.depth_uav};
+  pass.dispatch_group_counts = {(width + 7u) / 8u, (height + 7u) / 8u, 1u};
+  // EvaluateBoundary owns the compute snapshot around motion, depth and NGX.
+  pass.revert_state_after_render = false;
+  if (!bridge.d3d11_device->create_resource(
+          reshade::api::resource_desc(width, height, 1, 1, reshade::api::format::r16g16b16a16_float,
+                                      1, reshade::api::memory_heap::gpu_only,
+                                      reshade::api::resource_usage::copy_source | reshade::api::resource_usage::copy_dest),
+          nullptr, reshade::api::resource_usage::copy_dest, &bridge.hudless)) {
+    RecordFailureLocked(BridgeFailure::CREATE_HUDLESS_OUTPUT);
+    reshade::log::message(reshade::log::level::error, "Batman DLSS-G: RGBA16F scene snapshot creation failed.");
+    assert(false && "Required Batman HUD-less snapshot allocation failed");
     TryDestroyResourcesLocked();
     return false;
   }
@@ -394,35 +250,28 @@ inline renodx::mods::streamline::HudlessInput GetHudlessSource() {
   auto* source_device = bridge.d3d11_device;
   if (bridge.ui.active) {
     auto& ui = bridge.ui;
-    if (!renodx::mods::streamline::TryWaitForD3D11FrameInputWrite()
-        || !ui.ExtractAlpha(ui.command_list, ui.accumulation, bridge.inputs.pairs[2].host_shared_resource)) {
-      ui.complete = false;
+    if (!renodx::mods::streamline::TryWaitForD3D11FrameInputWrite()) {
+      bridge.hudless_ready = false;
+      bridge.status.hudless_handoff_frame_index = UINT64_MAX;
+      RecordFailureLocked(BridgeFailure::TEMPORAL_INPUTS);
+      return {};
     }
+    ui.complete = ui.ExtractAlpha(ui.command_list, ui.accumulation, bridge.inputs.pairs[2].host_shared_resource);
   }
   bridge.status.hudless_handoff_frame_index = UINT64_MAX;
   if (!IsActive() || source_device == nullptr
       || source_device->get_api() != reshade::api::device_api::d3d11
-      || !bridge.hudless.ready || bridge.hudless.resource.handle == 0u
+      || !bridge.hudless_ready || bridge.hudless.handle == 0u
       || !bridge.status.frame_ready
-      || bridge.hudless.frame_index != bridge.status.frame_index
+      || bridge.hudless_frame_index != bridge.status.frame_index
       || bridge.temporal.frame_index != bridge.status.frame_index) {
-    bridge.hudless.ready = false;
+    bridge.hudless_ready = false;
     return {};
   }
-  const auto desc = source_device->get_resource_desc(bridge.hudless.resource);
-  if (desc.type != reshade::api::resource_type::texture_2d
-      || desc.texture.width != bridge.inputs.width
-      || desc.texture.height != bridge.inputs.height
-      || desc.texture.samples != 1u
-      || reshade::api::format_to_default_typed(desc.texture.format, 0u)
-             != reshade::api::format::r10g10b10a2_unorm) {
-    bridge.hudless.ready = false;
-    RecordFailureLocked(BridgeFailure::HUDLESS_INPUT);
-    return {};
-  }
-  bridge.hudless.ready = false;
-  bridge.status.hudless_handoff_frame_index = bridge.hudless.frame_index;
-  return {.device = source_device, .resource = bridge.hudless.resource};
+  bridge.hudless_ready = false;
+  bridge.status.hudless_handoff_frame_index = bridge.hudless_frame_index;
+  return {.device = source_device, .resource = bridge.hudless, .output_conversion = bridge.conversion,
+          .opaque_alpha = true, .producer_commands = bridge.ui.command_list};
 }
 
 inline renodx::mods::streamline::FrameInput GetFrame() {
@@ -434,9 +283,9 @@ inline renodx::mods::streamline::FrameInput GetFrame() {
   };
   bridge.inputs.Bind(&frame);
   const bool requested = frame.options.mode != renodx::utils::dlss::frame_generation::Mode::OFF;
-  const bool ui_alpha_valid = bridge.ui.complete && bridge.ui.frame_index == status.frame_index;
+  if (!bridge.ui.complete || bridge.ui.frame_index != status.frame_index) frame.ui_alpha = {};
   const auto& temporal = frame.temporal;
-  frame.ready = requested && IsActive() && status.resources_ready && status.frame_ready && ui_alpha_valid
+  frame.ready = requested && IsActive() && status.resources_ready && status.frame_ready
                 && status.frame_index == temporal.frame_index
                 && status.hudless_handoff_frame_index == status.frame_index
                 && temporal.projection_valid && temporal.camera_matrices_valid
@@ -459,8 +308,6 @@ inline renodx::mods::streamline::FrameInput GetFrame() {
     frame.waiting_reason = "Waiting for temporal resources";
   } else if (!status.frame_ready) {
     frame.waiting_reason = "Waiting for depth and motion";
-  } else if (!ui_alpha_valid) {
-    frame.waiting_reason = "Waiting for matching UI coverage";
   } else if (status.hudless_handoff_frame_index != status.frame_index) {
     frame.waiting_reason = "Waiting for matching HUD-less frame";
   } else if (!frame.ready) {
@@ -517,64 +364,47 @@ inline bool CaptureHudlessColor(
     reshade::api::command_list* command_list,
     reshade::api::resource source,
     uint64_t frame_index,
-    std::span<const float> shader_injection) {
+    const renodx::mods::streamline::Constants& conversion) {
   std::scoped_lock lock(internal::bridge.mutex);
   auto& bridge = internal::bridge;
   if (!IsActive() || command_list->get_device() != bridge.d3d11_device) return false;
   bridge.ui.active = false;
   bridge.ui.complete = false;
-  bridge.hudless.ready = false;
+  bridge.hudless_ready = false;
   bridge.status.hudless_handoff_frame_index = UINT64_MAX;
-  if (shader_injection.empty()) return false;
-  const auto source_desc = command_list->get_device()->get_resource_desc(source);
-  if (!internal::EnsureResourcesLocked(source_desc.texture.width, source_desc.texture.height)
-      || !internal::EnsureHudlessOutputLocked(command_list, source)) {
-    return false;
-  }
-
-  auto* native_context = reinterpret_cast<ID3D11DeviceContext*>(
-      static_cast<uintptr_t>(command_list->get_native()));
-  if (native_context == nullptr) {
+  const auto desc = bridge.d3d11_device->get_resource_desc(source);
+  if (desc.type != reshade::api::resource_type::texture_2d
+      || desc.texture.depth_or_layers != 1u || desc.texture.levels != 1u || desc.texture.samples != 1u
+      || reshade::api::format_to_default_typed(desc.texture.format, 0u) != reshade::api::format::r16g16b16a16_float) {
     internal::RecordFailureLocked(BridgeFailure::HUDLESS_INPUT);
-    assert(native_context != nullptr && "Batman HUD-less capture requires a native D3D11 context");
     return false;
   }
-  assert(renodx::utils::state::GetSnapshot(command_list).has_value()
-         && "Batman HUD-less capture requires tracked command-list state for restoration");
-  ID3D11UnorderedAccessView* previous_uav = nullptr;
-  native_context->CSGetUnorderedAccessViews(0u, 1u, &previous_uav);
-  ID3D11UnorderedAccessView* null_uav = nullptr;
-  native_context->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
-  bridge.hudless.pass.push_constants[renodx::utils::render::ConstantBuffersSlots{13u, 0u}] =
-      shader_injection;
-  const bool rendered = bridge.hudless.pass.Render(command_list);
-  native_context->CSSetUnorderedAccessViews(0u, 1u, &previous_uav, nullptr);
-  if (previous_uav != nullptr) previous_uav->Release();
-  if (!rendered) {
-    internal::RecordFailureLocked(BridgeFailure::RENDER_HUDLESS_OUTPUT);
-    assert(rendered && "Batman HUD-less RenderPass failed; inspect pipeline, bindings, and state restoration");
-    return false;
-  }
+  if (!internal::EnsureResourcesLocked(desc.texture.width, desc.texture.height)) return false;
 
-  bridge.hudless.frame_index = frame_index;
+  // UI draws can overwrite the clone before the D3D12 output pass runs.
+  auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(command_list->get_native()));
+  assert(context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE);
+  command_list->copy_resource(source, bridge.hudless);
+  bridge.conversion = conversion;
+  bridge.hudless_frame_index = frame_index;
   bridge.ui.Begin(command_list, frame_index);
-  bridge.hudless.ready = true;
+  bridge.hudless_ready = true;
   ++bridge.status.hudless_capture_count;
   bridge.status.failure = BridgeFailure::NONE;
   if (bridge.status.hudless_capture_count == 1u) {
     reshade::log::message(
         reshade::log::level::info,
-        "Batman DLSS-G: first HUD-less scene frame encoded to RGB10A2 before UI.");
+        "Batman DLSS-G: first RGBA16F scene snapshot captured before UI.");
   }
   return true;
 }
 
 inline bool BridgeTemporalInputs(
-    ID3D11DeviceContext* context,
-    ID3D11ShaderResourceView* depth_source,
-    ID3D11Texture2D* motion_source,
+    reshade::api::command_list* commands,
+    reshade::api::resource_view depth_source,
+    reshade::api::resource motion_source,
     const renodx::utils::dlss::temporal::FrameState& temporal) {
-  if (context == nullptr || depth_source == nullptr || motion_source == nullptr
+  if (!depth_source.handle || !motion_source.handle
       || temporal.render_width == 0u || temporal.render_height == 0u) {
     std::scoped_lock lock(internal::bridge.mutex);
     internal::RecordFailureLocked(BridgeFailure::INVALID_INPUTS);
@@ -587,34 +417,19 @@ inline bool BridgeTemporalInputs(
     return false;
   }
 
-  auto* motion_destination = reinterpret_cast<ID3D11Resource*>(
-      static_cast<uintptr_t>(internal::bridge.inputs.pairs[1].host_shared_resource.handle));
-  if (motion_destination == nullptr) {
-    internal::RecordFailureLocked(BridgeFailure::MOTION_RESOURCE);
-    reshade::log::message(reshade::log::level::error,
-                          "Batman DLSS-G: initialized bridge is missing its motion destination resource.");
-    assert(motion_destination != nullptr && "Initialized bridge requires a motion destination resource");
-    return false;
-  }
   if (!renodx::mods::streamline::TryWaitForD3D11FrameInputWrite()) {
     internal::bridge.status.frame_ready = false;
     return false;
   }
-  context->CopyResource(motion_destination, motion_source);
-
-  ID3D11UnorderedAccessView* depth_uav = internal::bridge.depth_uav.Get();
-  context->CSSetShader(internal::bridge.depth_shader.Get(), nullptr, 0u);
-  context->CSSetShaderResources(0u, 1u, &depth_source);
-  context->CSSetUnorderedAccessViews(0u, 1u, &depth_uav, nullptr);
-  context->Dispatch(
-      (temporal.render_width + 7u) / 8u,
-      (temporal.render_height + 7u) / 8u,
-      1u);
-  ID3D11ShaderResourceView* null_srv = nullptr;
-  ID3D11UnorderedAccessView* null_uav = nullptr;
-  context->CSSetShaderResources(0u, 1u, &null_srv);
-  context->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
-  context->CSSetShader(nullptr, nullptr, 0u);
+  commands->copy_resource(motion_source, internal::bridge.inputs.pairs[1].host_shared_resource);
+  auto& pass = internal::bridge.depth_pass;
+  pass.shader_resource_slots.views[0] = depth_source;
+  if (!pass.Render(commands)) {
+    internal::RecordFailureLocked(BridgeFailure::DEPTH_SHADER);
+    reshade::log::message(reshade::log::level::error, "Batman DLSS-G: depth extraction failed.");
+    assert(false && "Required Batman depth extraction failed");
+    return false;
+  }
 
   internal::bridge.temporal = temporal;
   internal::bridge.status.frame_ready = true;

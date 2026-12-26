@@ -67,6 +67,12 @@ the buffer and stride from the matching upload before drawing and clear stream
 sides of the final target's diagonal: a successful present and a correctly
 bound scene texture did not catch missing lower-right coverage in Hat.
 
+`UIReplayBlend` classifies full-RGB source-over draws (straight or premultiplied)
+for both D3D9 and D3D11. Only Hat's known UI shaders also replay opaque
+replacement draws. Skip unsupported draws without discarding earlier coverage.
+Unity omits incomplete coverage but still invalidates a scene when its UI target
+is overwritten by a copy or clear.
+
 For HUD coverage, start at the destination of the completed final scene draw
 after `RenderIntermediatePass`. Check both the translucent credits and the red
 star over the character in gameplay. The star shaders discard on texture
@@ -124,7 +130,19 @@ chain and applying its color space. An in-place buffer resize keeps the same
 chain; releasing it clears readiness before native release, even when the
 device survives. Readiness is not a generated-frame count.
 
+For a D3D11 host with a separate D3D12 output, a host `ResizeBuffers` resets
+frame inputs and releases host sources without destroying the output chain.
+The next host Present checks the new dimensions and required buffer count.
+A same-size reset with enough buffers should not recreate or resize the output
+unless recovery was already pending. Test this after FG becomes active: verify
+retained Off, recovery, current input tags and consecutive generated-frame
+evidence. Test an actual size change separately from a same-size reset.
+
 ### Capturing D3D11 temporal inputs
+
+Call `unity_frame_capture::Use` on attach and detach even when frame generation
+is off. It registers the constant-buffer shadows that `D3D11PixelConstants`
+reads for camera capture. Unity adapters must not register them a second time.
 
 Use a separate `D3D11Texture` for each input. Capture on the immediate context
 at the draw where the source is still bound, before the engine reuses it. A
@@ -133,6 +151,32 @@ copy intact. Before consuming it, check `View()` for a non-null handle and
 match `FrameIndex()` to the application frame: zero is a valid frame ID, not
 an absence sentinel. The copy preserves source pixels; it does not establish
 that another queue or the SDK has finished reading them.
+
+For a pre-UI scene, use `CreateSnapshot` with a compatible typed view. Copy
+before the source is overwritten and keep the snapshot and view alive through
+handoff. Unity's direct and intermediate copies both finish in `AfterCopy`.
+
+`Preprocessor` now takes a ReShade device, resource handles and an immediate
+command list instead of native D3D11 pointers. Prepare motion before exposure,
+keep shader bytecode alive for the cached passes, and clear compute bindings
+between dispatches and vendor evaluation. Restore the game's original compute
+state afterward. Reset cached outputs before destroying the device.
+
+Pass the immediate ReShade command list and a `D3D11Reconstruction::Evaluation`
+to `TryEvaluate`. The host initializes NGX and copies successful output back
+into the scene on that list. Keep the caller's state scope around the entire
+operation: Batman saves native compute bindings before preprocessing, whereas
+Unity restores its command-list snapshot after evaluation, including failure.
+
+For a D3D11 capture like Tunic's, supply frame-matched inputs and orientation
+to `D3D11Integration`. Missing UI coverage disables recomposition for that
+submission only. Leave the alpha slot empty without moving scene color from
+`u3`. A failed synchronization is not a missing mask: do not reuse busy inputs.
+
+Borrow `HudlessInput::producer_commands` only during synchronous resolve.
+Copy on the producer's immediate list between its reuse wait and ready signal.
+The D3D12 output queue encodes the pre-UI snapshot using the captured output
+settings. Do not record source work on the output worker.
 
 ### Submitting an application frame
 
@@ -159,7 +203,12 @@ SDK shutdown. On a bound, feature-ready runtime, Off does not require input
 dimensions, formats, or a backbuffer count. Leave unknown values unset rather
 than inventing sizes before the first capture. Fixed and Automatic still
 require valid frame dimensions, formats, and a backbuffer count.
-A successful submission alone does not establish generation.
+The shared provider reports **Ready** on successful submission. It promotes
+that same frame to **Active** only when the completion reports more than one
+present across consecutive application frame IDs. The first measurement after
+a gap, reset, failed marker or failed query cannot establish generation.
+Discarding an ambiguous count does not discard a valid retirement fence.
+Neither Ready nor Active forces a temporal history reset.
 
 Pass the current saved Reflex preference even when frame generation is Off or
 temporarily suspended. Active frame generation promotes Reflex Off to On without

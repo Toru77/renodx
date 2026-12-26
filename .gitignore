@@ -37,6 +37,7 @@ build.ninja/**
 build32.ninja/**
 build.vs/**
 build32.vs/**
+/build-*/
 
 bin/**
 **/.vshistory/
@@ -61,3 +62,6 @@ tmp/*
 
 # Local Claude Code permission settings (per-user)
 .claude/settings.local.json
+
+# .dev folder
+.dev/
