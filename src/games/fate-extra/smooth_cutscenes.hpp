@@ -13,6 +13,7 @@
 #include <shared_mutex>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <include/reshade.hpp>
@@ -135,7 +136,7 @@ struct State {
   std::shared_mutex anim_mutex;
   std::unordered_map<ObjectKey, AnimHoldInfo, ObjectKeyHash> anim_cache;
   std::unordered_map<ObjectKey, PatchedSection, ObjectKeyHash> sections;
-  std::unordered_map<ObjectKey, int32_t, ObjectKeyHash> looped_players;
+  std::unordered_map<const uint8_t*, std::pair<ObjectKey, int32_t>> looped_players;
   GetBonePoseFn get_bone_pose = nullptr;
   reshade::api::device* device = nullptr;
   uint64_t xform_section_class_name = 0u;
@@ -176,8 +177,9 @@ inline void ApplySectionBuffers(const ObjectKey& key, PatchedSection* section, b
 }
 
 inline void RestoreLoopedPlayers() {
-  for (const auto& [key, original_loop_count] : state.looped_players) {
-    if (!game_objects::IsAlive(key.ptr, key.index, key.serial)) continue;
+  for (const auto& [ptr, entry] : state.looped_players) {
+    const auto& [key, original_loop_count] = entry;
+    if (!game_objects::IsAlive(key.ptr, key.index, 0)) continue;
     std::memcpy(
         const_cast<uint8_t*>(key.ptr) + LS_PLAYER_LOOP_COUNT_OFFSET,
         &original_loop_count,
@@ -263,11 +265,11 @@ inline void __fastcall HookGetBonePose(
                           + a[i].rot[1] * b[i].rot[1]
                           + a[i].rot[2] * b[i].rot[2]
                           + a[i].rot[3] * b[i].rot[3];
-        if (trans_dist_sq > 0.0004f || std::fabs(dot) < 0.99999f) {
+        if (trans_dist_sq > 0.04f || std::fabs(dot) < 0.99995f) {
           ++moved;
         }
       }
-      return moved * 20 <= count;
+      return moved * 100 <= count * 15;
     };
 
     uint8_t probe_ctx[0x20];
@@ -293,7 +295,8 @@ inline void __fastcall HookGetBonePose(
     }
 
     AnimHoldInfo info{.is_stepped = false, .fps = fps, .num_frames = num_frames};
-    if (same_pairs >= 6) {
+    int32_t span_frames = 0;
+    if (same_pairs >= 5) {
       info.is_stepped = true;
       info.spans.assign(static_cast<std::size_t>(num_frames), {});
 
@@ -318,11 +321,26 @@ inline void __fastcall HookGetBonePose(
             for (int32_t k = run_start; k < run_start + run_len; ++k) {
               info.spans[static_cast<std::size_t>(k)] = fill;
             }
+            span_frames += run_len;
           }
           run_start = f;
           probe_a.swap(probe_b);
         }
       }
+    }
+
+    if (info.is_stepped || same_pairs >= 2) {
+      renodx::utils::log::i(
+          "fate-extra smooth_cutscenes: probe ",
+          game_objects::ObjectName(anim_sequence),
+          " stepped=",
+          (info.is_stepped ? 1 : 0),
+          " same_pairs=",
+          same_pairs,
+          "/16 num_frames=",
+          num_frames,
+          " span_frames=",
+          span_frames);
     }
 
     is_stepped = info.is_stepped;
@@ -469,36 +487,46 @@ inline void OnGameTick() {
             }
 
             int32_t dt_400_count = 0;
-            for (int32_t k = 0; k + 1 < times_num; ++k) {
-              if (times_data[k + 1] - times_data[k] == EXPECTED_FRAME_STEP_TICKS) {
-                ++dt_400_count;
-              }
-            }
-            if (dt_400_count * 2 < (times_num - 1)) continue;
-
-            int32_t step_runs = 0;
             int32_t const_keys = 0;
+            int32_t sparse_const_keys = 0;
             for (int32_t k = 0; k < times_num; ++k) {
-              if (values_data[k].interp_mode == 1u) {
+              const bool is_const = values_data[k].interp_mode == 1u;
+              if (is_const) {
                 ++const_keys;
               }
+              if (k + 1 < times_num) {
+                const int32_t dt = times_data[k + 1] - times_data[k];
+                if (dt == EXPECTED_FRAME_STEP_TICKS) {
+                  ++dt_400_count;
+                }
+                if (is_const && dt > 0 && dt <= EXPECTED_FRAME_STEP_TICKS * 4) {
+                  ++sparse_const_keys;
+                }
+              }
             }
 
-            int32_t run_start = 0;
-            while (run_start < times_num) {
-              int32_t run_end = run_start + 1;
-              while (run_end < times_num
-                     && times_data[run_end] - times_data[run_end - 1] == EXPECTED_FRAME_STEP_TICKS
-                     && std::fabs(values_data[run_end].value - values_data[run_start].value) < 1e-4f) {
-                ++run_end;
+            const bool is_dense_60hz = dt_400_count * 2 >= (times_num - 1);
+            int32_t step_runs = 0;
+            if (is_dense_60hz) {
+              int32_t run_start = 0;
+              while (run_start < times_num) {
+                int32_t run_end = run_start + 1;
+                while (run_end < times_num
+                       && times_data[run_end] - times_data[run_end - 1] == EXPECTED_FRAME_STEP_TICKS
+                       && std::fabs(values_data[run_end].value - values_data[run_start].value) < 1e-4f) {
+                  ++run_end;
+                }
+                const int32_t run_len = run_end - run_start;
+                if (run_len == 2 || run_len == 3) {
+                  ++step_runs;
+                }
+                run_start = run_end;
               }
-              const int32_t run_len = run_end - run_start;
-              if (run_len == 2 || run_len == 3) {
-                ++step_runs;
-              }
-              run_start = run_end;
             }
-            if (step_runs < 6 && const_keys * 2 < times_num) continue;
+
+            const bool qualifies_dense = is_dense_60hz && (step_runs >= 6 || const_keys * 2 >= times_num);
+            const bool qualifies_sparse = const_keys >= 4 && sparse_const_keys >= 4;
+            if (!qualifies_dense && !qualifies_sparse) continue;
 
             PatchedChannel channel{
                 .offset = ch_offset,
@@ -509,49 +537,63 @@ inline void OnGameTick() {
             channel.smoothed = channel.original;
 
             const float max_jump = (is_rot ? 45.f : 250.f);
-            run_start = 0;
-            while (run_start < times_num) {
-              int32_t run_end = run_start + 1;
-              while (run_end < times_num
-                     && times_data[run_end] - times_data[run_end - 1] == EXPECTED_FRAME_STEP_TICKS
-                     && std::fabs(channel.original[static_cast<std::size_t>(run_end)].value
-                                  - channel.original[static_cast<std::size_t>(run_start)].value)
-                            < 1e-4f) {
-                ++run_end;
-              }
-              const int32_t run_len = run_end - run_start;
-              if ((run_len == 2 || run_len == 3)
-                  && run_end < times_num
-                  && times_data[run_end] - times_data[run_end - 1] == EXPECTED_FRAME_STEP_TICKS) {
-                const float v0 = channel.original[static_cast<std::size_t>(run_start)].value;
-                float delta = channel.original[static_cast<std::size_t>(run_end)].value - v0;
-                if (is_rot) {
-                  delta = std::remainder(delta, 360.f);
+            bool modified = false;
+            if (is_dense_60hz) {
+              int32_t run_start = 0;
+              while (run_start < times_num) {
+                int32_t run_end = run_start + 1;
+                while (run_end < times_num
+                       && times_data[run_end] - times_data[run_end - 1] == EXPECTED_FRAME_STEP_TICKS
+                       && std::fabs(channel.original[static_cast<std::size_t>(run_end)].value
+                                    - channel.original[static_cast<std::size_t>(run_start)].value)
+                              < 1e-4f) {
+                  ++run_end;
                 }
-                if (std::fabs(delta) <= max_jump) {
-                  for (int32_t k = run_start; k < run_end; ++k) {
-                    const float frac = static_cast<float>(k - run_start) / static_cast<float>(run_len);
-                    FloatKey& dst = channel.smoothed[static_cast<std::size_t>(k)];
-                    dst.value = v0 + delta * frac;
-                    dst.interp_mode = 0u;
+                const int32_t run_len = run_end - run_start;
+                if ((run_len == 2 || run_len == 3)
+                    && run_end < times_num
+                    && times_data[run_end] - times_data[run_end - 1] == EXPECTED_FRAME_STEP_TICKS) {
+                  const float v0 = channel.original[static_cast<std::size_t>(run_start)].value;
+                  float delta = channel.original[static_cast<std::size_t>(run_end)].value - v0;
+                  if (is_rot) {
+                    delta = std::remainder(delta, 360.f);
+                  }
+                  if (std::fabs(delta) <= max_jump) {
+                    for (int32_t k = run_start; k < run_end; ++k) {
+                      const float frac = static_cast<float>(k - run_start) / static_cast<float>(run_len);
+                      FloatKey& dst = channel.smoothed[static_cast<std::size_t>(k)];
+                      const float new_value = v0 + delta * frac;
+                      if (dst.value != new_value || dst.interp_mode != 0u) {
+                        dst.value = new_value;
+                        dst.interp_mode = 0u;
+                        modified = true;
+                      }
+                    }
                   }
                 }
-              } else if (run_len == 1
-                         && run_end < times_num
-                         && channel.original[static_cast<std::size_t>(run_start)].interp_mode == 1u) {
-                const float v0 = channel.original[static_cast<std::size_t>(run_start)].value;
-                float delta = channel.original[static_cast<std::size_t>(run_end)].value - v0;
-                if (is_rot) {
-                  delta = std::remainder(delta, 360.f);
-                }
-                if (std::fabs(delta) <= max_jump) {
-                  channel.smoothed[static_cast<std::size_t>(run_start)].interp_mode = 0u;
-                }
+                run_start = run_end;
               }
-              run_start = run_end;
             }
 
-            patched.channels.push_back(std::move(channel));
+            for (int32_t k = 0; k + 1 < times_num; ++k) {
+              const std::size_t idx = static_cast<std::size_t>(k);
+              if (channel.original[idx].interp_mode != 1u) continue;
+              const int32_t dt = times_data[k + 1] - times_data[k];
+              if (dt <= 0 || dt > EXPECTED_FRAME_STEP_TICKS * 4) continue;
+              const float v0 = channel.original[idx].value;
+              float delta = channel.original[idx + 1u].value - v0;
+              if (is_rot) {
+                delta = std::remainder(delta, 360.f);
+              }
+              if (std::fabs(delta) <= max_jump && channel.smoothed[idx].interp_mode != 0u) {
+                channel.smoothed[idx].interp_mode = 0u;
+                modified = true;
+              }
+            }
+
+            if (modified) {
+              patched.channels.push_back(std::move(channel));
+            }
           }
 
           if (!patched.channels.empty()) {
@@ -615,10 +657,15 @@ inline void OnGameTick() {
         int32_t serial = 0;
         std::memcpy(&serial, item + ITEM_SERIAL_OFFSET, sizeof(serial));
         const ObjectKey key{.ptr = object, .index = i, .serial = serial};
-        if (!state.looped_players.contains(key)) {
-          int32_t original_loop_count = 0;
-          std::memcpy(&original_loop_count, object + LS_PLAYER_LOOP_COUNT_OFFSET, sizeof(original_loop_count));
-          state.looped_players.emplace(key, original_loop_count);
+        if (const auto it = state.looped_players.find(object); it != state.looped_players.end()) {
+          auto& [stored_ptr, entry] = *it;
+          auto& [stored_key, original_loop_count] = entry;
+          stored_key = key;
+        } else {
+          int32_t current_loop = 0;
+          std::memcpy(&current_loop, object + LS_PLAYER_LOOP_COUNT_OFFSET, sizeof(current_loop));
+          const int32_t original_loop_count = (current_loop == -1 ? 0 : current_loop);
+          state.looped_players.emplace(object, std::pair{key, original_loop_count});
         }
         const int32_t infinite_loop = -1;
         std::memcpy(object + LS_PLAYER_LOOP_COUNT_OFFSET, &infinite_loop, sizeof(infinite_loop));
