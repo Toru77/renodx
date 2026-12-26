@@ -302,7 +302,7 @@ inline void __fastcall HookGetBonePose(
     int32_t r3 = 0;
     int32_t r4_6 = 0;
     int32_t r7p = 0;
-    if (same_pairs >= 4) {
+    if (same_pairs >= 3) {
       info.spans.assign(static_cast<std::size_t>(num_frames), {});
 
       const auto count_run = [&](int32_t len) {
@@ -350,13 +350,13 @@ inline void __fastcall HookGetBonePose(
       const int32_t tail_len = num_frames - run_start;
       count_run(tail_len);
 
-      info.is_stepped = (span_frames >= 8 && span_frames * 100 >= num_frames * 20);
+      info.is_stepped = (span_frames >= 8 && span_frames * 100 >= num_frames * 15);
       if (!info.is_stepped) {
         info.spans.clear();
       }
     }
 
-    if (info.is_stepped || same_pairs >= 4) {
+    if (info.is_stepped || same_pairs >= 3) {
       const std::string name = game_objects::ObjectName(anim_sequence);
       renodx::utils::log::i(
           "fate-extra smooth_cutscenes: probe ",
@@ -527,6 +527,7 @@ inline void OnGameTick() {
             int32_t dt_400_count = 0;
             int32_t const_keys = 0;
             int32_t sparse_const_keys = 0;
+            int32_t dup_sawtooth = 0;
             for (int32_t k = 0; k < times_num; ++k) {
               const bool is_const = values_data[k].interp_mode == 1u;
               if (is_const) {
@@ -540,6 +541,12 @@ inline void OnGameTick() {
                 if (is_const && dt > 0 && dt <= EXPECTED_FRAME_STEP_TICKS * 4) {
                   ++sparse_const_keys;
                 }
+              }
+              if (k >= 2
+                  && times_data[k] == times_data[k - 1]
+                  && std::fabs(values_data[k].value - values_data[k - 2].value) < 1e-3f
+                  && std::fabs(values_data[k].value - values_data[k - 1].value) > 1e-4f) {
+                ++dup_sawtooth;
               }
             }
 
@@ -555,7 +562,7 @@ inline void OnGameTick() {
                   ++run_end;
                 }
                 const int32_t run_len = run_end - run_start;
-                if (run_len == 2 || run_len == 3) {
+                if (run_len >= 2 && run_len <= 6) {
                   ++step_runs;
                 }
                 run_start = run_end;
@@ -564,7 +571,8 @@ inline void OnGameTick() {
 
             const bool qualifies_dense = is_dense_60hz && (step_runs >= 6 || const_keys * 2 >= times_num);
             const bool qualifies_sparse = const_keys >= 4 && sparse_const_keys >= 4;
-            if (!qualifies_dense && !qualifies_sparse) continue;
+            const bool qualifies_sawtooth = dup_sawtooth >= 10;
+            if (!qualifies_dense && !qualifies_sparse && !qualifies_sawtooth) continue;
 
             PatchedChannel channel{
                 .offset = ch_offset,
@@ -588,7 +596,7 @@ inline void OnGameTick() {
                   ++run_end;
                 }
                 const int32_t run_len = run_end - run_start;
-                if ((run_len == 2 || run_len == 3)
+                if ((run_len >= 2 && run_len <= 6)
                     && run_end < times_num
                     && times_data[run_end] - times_data[run_end - 1] == EXPECTED_FRAME_STEP_TICKS) {
                   const float v0 = channel.original[static_cast<std::size_t>(run_start)].value;
@@ -626,6 +634,24 @@ inline void OnGameTick() {
               if (std::fabs(delta) <= max_jump && channel.smoothed[idx].interp_mode != 0u) {
                 channel.smoothed[idx].interp_mode = 0u;
                 modified = true;
+              }
+            }
+
+            if (qualifies_sawtooth) {
+              for (int32_t k = 2; k < times_num; ++k) {
+                if (times_data[k] == times_data[k - 1]
+                    && std::fabs(channel.original[static_cast<std::size_t>(k)].value
+                                 - channel.original[static_cast<std::size_t>(k - 2)].value)
+                           < 1e-3f
+                    && std::fabs(channel.original[static_cast<std::size_t>(k)].value
+                                 - channel.original[static_cast<std::size_t>(k - 1)].value)
+                           > 1e-4f) {
+                  channel.smoothed[static_cast<std::size_t>(k)].value =
+                      channel.original[static_cast<std::size_t>(k - 1)].value;
+                  channel.smoothed[static_cast<std::size_t>(k)].interp_mode = 0u;
+                  channel.smoothed[static_cast<std::size_t>(k - 1)].interp_mode = 0u;
+                  modified = true;
+                }
               }
             }
 
