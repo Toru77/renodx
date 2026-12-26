@@ -119,6 +119,7 @@ inline constexpr std::size_t ITEM_FLAGS_OFFSET = 0x08u;
 inline constexpr std::size_t ANIM_SEQ_LENGTH_OFFSET = 0x90u;
 inline constexpr std::size_t ANIM_NUM_FRAMES_OFFSET = 0xB0u;
 inline constexpr std::size_t ANIM_ADDITIVE_TYPE_OFFSET = 0x158u;
+inline constexpr std::size_t EXTRACT_CTX_CURRENT_TIME_OFFSET = 0x04u;
 
 // Offsets relative to each channel's Times TArray (section + 0x118, +0x1B8, ...).
 inline constexpr std::size_t CHANNEL_TIMES_DATA_OFFSET = 0x00u;
@@ -231,7 +232,7 @@ inline void __fastcall HookGetBonePose(
   bool is_stepped = false;
   HoldSpan span{};
   float current_time = 0.f;
-  std::memcpy(&current_time, extraction_context, sizeof(current_time));
+  std::memcpy(&current_time, extraction_context + EXTRACT_CTX_CURRENT_TIME_OFFSET, sizeof(current_time));
   const int32_t frame = std::clamp(
       static_cast<int32_t>(std::floor(current_time * fps)), 0, num_frames - 1);
 
@@ -265,11 +266,11 @@ inline void __fastcall HookGetBonePose(
                           + a[i].rot[1] * b[i].rot[1]
                           + a[i].rot[2] * b[i].rot[2]
                           + a[i].rot[3] * b[i].rot[3];
-        if (trans_dist_sq > 0.04f || std::fabs(dot) < 0.99995f) {
+        if (trans_dist_sq > 0.01f || std::fabs(dot) < 0.999995f) {
           ++moved;
         }
       }
-      return moved * 100 <= count * 15;
+      return moved * 100 <= count * 2;
     };
 
     uint8_t probe_ctx[0x20];
@@ -283,10 +284,10 @@ inline void __fastcall HookGetBonePose(
           (static_cast<int64_t>(probe_max - probe_min) * p) / 15);
       const float t0 = static_cast<float>(f) / fps;
       const float t1 = static_cast<float>(f + 1) / fps;
-      std::memcpy(probe_ctx, &t0, sizeof(t0));
+      std::memcpy(probe_ctx + EXTRACT_CTX_CURRENT_TIME_OFFSET, &t0, sizeof(t0));
       state.get_bone_pose(anim_sequence, out_animation_pose_data, probe_ctx, false);
       std::memcpy(probe_a.data(), pose->data, bone_count * sizeof(BoneTransform));
-      std::memcpy(probe_ctx, &t1, sizeof(t1));
+      std::memcpy(probe_ctx + EXTRACT_CTX_CURRENT_TIME_OFFSET, &t1, sizeof(t1));
       state.get_bone_pose(anim_sequence, out_animation_pose_data, probe_ctx, false);
       std::memcpy(probe_b.data(), pose->data, bone_count * sizeof(BoneTransform));
       if (poses_equal(probe_a.data(), probe_b.data(), pose->num)) {
@@ -297,18 +298,17 @@ inline void __fastcall HookGetBonePose(
     AnimHoldInfo info{.is_stepped = false, .fps = fps, .num_frames = num_frames};
     int32_t span_frames = 0;
     if (same_pairs >= 5) {
-      info.is_stepped = true;
       info.spans.assign(static_cast<std::size_t>(num_frames), {});
 
       const float first_time = 0.f;
-      std::memcpy(probe_ctx, &first_time, sizeof(first_time));
+      std::memcpy(probe_ctx + EXTRACT_CTX_CURRENT_TIME_OFFSET, &first_time, sizeof(first_time));
       state.get_bone_pose(anim_sequence, out_animation_pose_data, probe_ctx, false);
       std::memcpy(probe_a.data(), pose->data, bone_count * sizeof(BoneTransform));
 
       int32_t run_start = 0;
       for (int32_t f = 1; f < num_frames; ++f) {
         const float sample_time = static_cast<float>(f) / fps;
-        std::memcpy(probe_ctx, &sample_time, sizeof(sample_time));
+        std::memcpy(probe_ctx + EXTRACT_CTX_CURRENT_TIME_OFFSET, &sample_time, sizeof(sample_time));
         state.get_bone_pose(anim_sequence, out_animation_pose_data, probe_ctx, false);
         std::memcpy(probe_b.data(), pose->data, bone_count * sizeof(BoneTransform));
         if (!poses_equal(probe_a.data(), probe_b.data(), pose->num)) {
@@ -326,6 +326,11 @@ inline void __fastcall HookGetBonePose(
           run_start = f;
           probe_a.swap(probe_b);
         }
+      }
+
+      info.is_stepped = (span_frames >= 4);
+      if (!info.is_stepped) {
+        info.spans.clear();
       }
     }
 
@@ -373,8 +378,8 @@ inline void __fastcall HookGetBonePose(
   uint8_t ctx_b[0x20];
   std::memcpy(ctx_a, extraction_context, sizeof(ctx_a));
   std::memcpy(ctx_b, extraction_context, sizeof(ctx_b));
-  std::memcpy(ctx_a, &t0, sizeof(t0));
-  std::memcpy(ctx_b, &t1, sizeof(t1));
+  std::memcpy(ctx_a + EXTRACT_CTX_CURRENT_TIME_OFFSET, &t0, sizeof(t0));
+  std::memcpy(ctx_b + EXTRACT_CTX_CURRENT_TIME_OFFSET, &t1, sizeof(t1));
 
   thread_local std::vector<BoneTransform> pose_b;
   const std::size_t bone_count = static_cast<std::size_t>(pose->num);
