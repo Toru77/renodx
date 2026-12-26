@@ -31,6 +31,7 @@
 
 #include "../../utils/log.hpp"
 #include "../../utils/pipeline.hpp"
+#include "../../utils/pipeline_layout.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/shader.hpp"
 #include "../../utils/state.hpp"
@@ -64,6 +65,9 @@ struct __declspec(uuid("f3a4d9c6-5b2e-4c7a-9e81-6d2f1a0b4c3e")) CommandListState
   std::atomic_bool has_target_refs = false;
   std::vector<uint64_t> target_ids;
   BatchState batch = {};
+  pipeline_layout saved_layout = {};
+  uint32_t saved_index = 0u;
+  descriptor_table saved_table = {};
 };
 
 struct Target {
@@ -143,6 +147,16 @@ struct State {
   std::thread worker;
 };
 inline State state;
+
+inline bool IsLiveCbvSrvDescriptorTable(device* dev, descriptor_table table) {
+  if (dev == nullptr || table.handle == 0u) return false;
+  descriptor_heap heap = {};
+  dev->get_descriptor_heap_offset(table, 0u, 0u, &heap, nullptr);
+  if (heap.handle == 0u) return false;
+  auto* native_heap = reinterpret_cast<ID3D12DescriptorHeap*>(heap.handle);
+  return native_heap != nullptr
+         && native_heap->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+}
 
 inline uint32_t SelectedScale() {
   const float setting = options::smooth_portraits;
@@ -895,6 +909,9 @@ inline void OnResetCommandList(command_list* list) {
   list_state->render_pass_depth = 0u;
   list_state->portrait_viewport = false;
   list_state->batch = {};
+  list_state->saved_layout = {};
+  list_state->saved_index = 0u;
+  list_state->saved_table = {};
 }
 
 inline void OnDestroyCommandList(command_list* list) {
@@ -907,6 +924,9 @@ inline void OnDestroyCommandList(command_list* list) {
     list_state->target_ids.clear();
   }
   list_state->batch = {};
+  list_state->saved_layout = {};
+  list_state->saved_index = 0u;
+  list_state->saved_table = {};
   list->destroy_private_data<CommandListState>();
 }
 
@@ -941,6 +961,14 @@ inline void FlushBatch(
     list->barrier(batch.original_rt_resource, resource_usage::render_target, *original_rt_current_usage);
   }
   if (restore_state && flush_snapshot.has_value()) {
+    if (list_state->saved_table.handle != 0u
+        && IsLiveCbvSrvDescriptorTable(list->get_device(), list_state->saved_table)
+        && renodx::utils::pipeline_layout::GetPipelineLayoutData(
+               list_state->saved_layout, [](const auto*) {})) {
+      list->bind_descriptor_tables(
+          shader_stage::all_graphics, list_state->saved_layout,
+          list_state->saved_index, 1u, &list_state->saved_table);
+    }
     flush_snapshot->Apply();
   }
 }
@@ -1147,6 +1175,18 @@ inline bool OnDrawIndexed(
       || compat->viewports.size() != 1u || compat->scissor_rects.size() != 1u
       || compat->primitive_topology == primitive_topology::undefined || !has_graphics_tables) {
     return fallback();
+  }
+  if (tables_it != compat->descriptor_tables.end()) {
+    const pipeline_layout tables_layout = tables_it->second.first;
+    const auto& tables = tables_it->second.second;
+    for (uint32_t index = 0u; index < tables.size(); ++index) {
+      if (tables[index].handle != 0u && IsLiveCbvSrvDescriptorTable(dev, tables[index])) {
+        list_state->saved_layout = tables_layout;
+        list_state->saved_index = index;
+        list_state->saved_table = tables[index];
+        break;
+      }
+    }
   }
   if (dev->get_resource_view_desc(original_rtv).format != format::r16g16b16a16_float) return fallback();
   const resource original_rt_resource = dev->get_resource_from_view(original_rtv);
