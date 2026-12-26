@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -146,7 +145,6 @@ struct State {
   uint64_t flow_ls_player_class_name = 0u;
   uint64_t battle_ls_player_class_name = 0u;
   uint64_t tick_counter = 0u;
-  std::atomic<int32_t> eval_log_count{0};
   bool last_smooth = false;
   bool last_loop = false;
   bool installed = false;
@@ -268,11 +266,11 @@ inline void __fastcall HookGetBonePose(
                           + a[i].rot[1] * b[i].rot[1]
                           + a[i].rot[2] * b[i].rot[2]
                           + a[i].rot[3] * b[i].rot[3];
-        if (trans_dist_sq > 0.02f || std::fabs(dot) < 0.99998f) {
+        if (trans_dist_sq > 0.01f || std::fabs(dot) < 0.999995f) {
           ++moved;
         }
       }
-      return moved * 100 <= count * 6;
+      return moved * 100 <= count * 2;
     };
 
     uint8_t probe_ctx[0x20];
@@ -304,7 +302,7 @@ inline void __fastcall HookGetBonePose(
     int32_t r3 = 0;
     int32_t r4_6 = 0;
     int32_t r7p = 0;
-    if (same_pairs >= 3) {
+    if (same_pairs >= 4) {
       info.spans.assign(static_cast<std::size_t>(num_frames), {});
 
       const auto count_run = [&](int32_t len) {
@@ -352,13 +350,13 @@ inline void __fastcall HookGetBonePose(
       const int32_t tail_len = num_frames - run_start;
       count_run(tail_len);
 
-      info.is_stepped = (span_frames >= 4);
+      info.is_stepped = (span_frames >= 8 && span_frames * 100 >= num_frames * 20);
       if (!info.is_stepped) {
         info.spans.clear();
       }
     }
 
-    if (info.is_stepped || same_pairs >= 2) {
+    if (info.is_stepped || same_pairs >= 4) {
       const std::string name = game_objects::ObjectName(anim_sequence);
       renodx::utils::log::i(
           "fate-extra smooth_cutscenes: probe ",
@@ -409,27 +407,6 @@ inline void __fastcall HookGetBonePose(
   const float t1 = static_cast<float>(span.start + span.len) / fps;
   const float alpha = std::clamp((current_time - t0) / (t1 - t0), 0.f, 1.f);
 
-  if (state.eval_log_count.load(std::memory_order_relaxed) < 8) {
-    const std::string name = game_objects::ObjectName(anim_sequence);
-    if (name.find("A_shot03") != std::string::npos || name.find("A_shot04") != std::string::npos) {
-      if (state.eval_log_count.fetch_add(1, std::memory_order_relaxed) < 8) {
-        renodx::utils::log::i(
-            "fate-extra smooth_cutscenes: eval ",
-            name,
-            " t=",
-            current_time,
-            " f=",
-            frame,
-            " span=",
-            span.start,
-            "+",
-            static_cast<int32_t>(span.len),
-            " alpha=",
-            alpha);
-      }
-    }
-  }
-
   uint8_t ctx_a[0x20];
   uint8_t ctx_b[0x20];
   std::memcpy(ctx_a, extraction_context, sizeof(ctx_a));
@@ -458,7 +435,7 @@ inline void __fastcall HookGetBonePose(
                 + out_bone.rot[1] * target_bone.rot[1]
                 + out_bone.rot[2] * target_bone.rot[2]
                 + out_bone.rot[3] * target_bone.rot[3];
-    if (trans_dist_sq > 2500.f || std::fabs(dot) < 0.92388f) continue;
+    if (trans_dist_sq > 90000.f || std::fabs(dot) < 0.5f) continue;
 
     for (int32_t axis = 0; axis < 3; ++axis) {
       out_bone.trans[axis] += (target_bone.trans[axis] - out_bone.trans[axis]) * alpha;
@@ -774,7 +751,6 @@ inline void OnInitDevice(reshade::api::device* device) {
   }
 
   if (state.get_bone_pose == nullptr) return;
-  state.eval_log_count.store(0, std::memory_order_relaxed);
   state.device = device;
   try {
     const std::array hooks = {
