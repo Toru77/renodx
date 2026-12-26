@@ -25,6 +25,7 @@
 #include "./outline_fade.hpp"
 #include "./pattern_scan.hpp"
 #include "./raw_mouse.hpp"
+#include "./smooth_cutscenes.hpp"
 #include "./texture_loading.hpp"
 #include "./turbo_battle.hpp"
 #include "./view_distance.hpp"
@@ -40,7 +41,6 @@
 #include "./cleanup_stats.hpp"
 #include "./event_script_stats.hpp"
 #include "./event_scripts.hpp"
-#include "./smooth_cutscenes.hpp"
 #include "./update_stats.hpp"
 #endif
 
@@ -106,12 +106,12 @@ inline void __fastcall HookEngineTick(void* engine_loop) {
   if (!early_menus::OnGameTick(elapsed_ms)) {
     early_files::OnGameTick(elapsed_ms);
   }
+  smooth_cutscenes::OnGameTick();
 #ifdef FATE_EXTRA_TRACY
   update_stats::OnGameTick();
   cleanup_stats::OnGameTick();
   event_script_stats::OnGameTick();
   event_scripts::OnGameTick();
-  smooth_cutscenes::OnGameTick();
 #endif
 }
 
@@ -125,9 +125,7 @@ inline void OnInitDevice(reshade::api::device* device) {
       && !visible_characters::state.installed && !outline_fade::state.installed
       && !character_movement::state.installed && !raw_mouse::state.installed
       && !turbo_battle::state.installed
-#ifdef FATE_EXTRA_TRACY
       && !smooth_cutscenes::state.installed
-#endif
   ) {
     static bool warned = false;
     if (!warned) {

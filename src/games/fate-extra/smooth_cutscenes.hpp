@@ -1,7 +1,5 @@
 #pragma once
 
-#ifdef FATE_EXTRA_TRACY
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -127,9 +125,11 @@ inline constexpr std::size_t CHANNEL_TIMES_NUM_OFFSET = 0x08u;
 inline constexpr std::size_t CHANNEL_VALUES_DATA_OFFSET = 0x10u;
 inline constexpr std::size_t CHANNEL_VALUES_NUM_OFFSET = 0x18u;
 
+#ifdef FATE_EXTRA_TRACY
 inline constexpr std::size_t LS_PLAYER_STATUS_OFFSET = 0x2B0u;
 inline constexpr std::size_t LS_PLAYER_SEQUENCE_OFFSET = 0x2B8u;
 inline constexpr std::size_t LS_PLAYER_LOOP_COUNT_OFFSET = 0x2D4u;
+#endif
 
 inline constexpr int32_t EXPECTED_FRAME_STEP_TICKS = 400;
 
@@ -137,16 +137,22 @@ struct State {
   std::shared_mutex anim_mutex;
   std::unordered_map<ObjectKey, AnimHoldInfo, ObjectKeyHash> anim_cache;
   std::unordered_map<ObjectKey, PatchedSection, ObjectKeyHash> sections;
+#ifdef FATE_EXTRA_TRACY
   std::unordered_map<const uint8_t*, std::pair<ObjectKey, int32_t>> looped_players;
+#endif
   GetBonePoseFn get_bone_pose = nullptr;
   reshade::api::device* device = nullptr;
   uint64_t xform_section_class_name = 0u;
+#ifdef FATE_EXTRA_TRACY
   uint64_t ls_player_class_name = 0u;
   uint64_t flow_ls_player_class_name = 0u;
   uint64_t battle_ls_player_class_name = 0u;
+#endif
   uint64_t tick_counter = 0u;
   bool last_smooth = false;
+#ifdef FATE_EXTRA_TRACY
   bool last_loop = false;
+#endif
   bool installed = false;
 };
 inline State state;
@@ -177,6 +183,7 @@ inline void ApplySectionBuffers(const ObjectKey& key, PatchedSection* section, b
   section->applied = apply;
 }
 
+#ifdef FATE_EXTRA_TRACY
 inline void RestoreLoopedPlayers() {
   for (const auto& [ptr, entry] : state.looped_players) {
     const auto& [key, original_loop_count] = entry;
@@ -188,6 +195,7 @@ inline void RestoreLoopedPlayers() {
   }
   state.looped_players.clear();
 }
+#endif
 
 inline void __fastcall HookGetBonePose(
     const uint8_t* anim_sequence,
@@ -297,14 +305,17 @@ inline void __fastcall HookGetBonePose(
 
     AnimHoldInfo info{.is_stepped = false, .fps = fps, .num_frames = num_frames};
     int32_t span_frames = 0;
+#ifdef FATE_EXTRA_TRACY
     int32_t r1 = 0;
     int32_t r2 = 0;
     int32_t r3 = 0;
     int32_t r4_6 = 0;
     int32_t r7p = 0;
+#endif
     if (same_pairs >= 3) {
       info.spans.assign(static_cast<std::size_t>(num_frames), {});
 
+#ifdef FATE_EXTRA_TRACY
       const auto count_run = [&](int32_t len) {
         if (len <= 1) {
           r1 += len;
@@ -318,6 +329,7 @@ inline void __fastcall HookGetBonePose(
           r7p += len;
         }
       };
+#endif
 
       const float first_time = 0.f;
       std::memcpy(probe_ctx + EXTRACT_CTX_CURRENT_TIME_OFFSET, &first_time, sizeof(first_time));
@@ -332,7 +344,9 @@ inline void __fastcall HookGetBonePose(
         std::memcpy(probe_b.data(), pose->data, bone_count * sizeof(BoneTransform));
         if (!poses_equal(probe_a.data(), probe_b.data(), pose->num)) {
           const int32_t run_len = f - run_start;
+#ifdef FATE_EXTRA_TRACY
           count_run(run_len);
+#endif
           if ((run_len >= 2 && run_len <= 6) && run_start + run_len < num_frames) {
             const HoldSpan fill{
                 .start = static_cast<uint16_t>(run_start),
@@ -347,8 +361,10 @@ inline void __fastcall HookGetBonePose(
           probe_a.swap(probe_b);
         }
       }
+#ifdef FATE_EXTRA_TRACY
       const int32_t tail_len = num_frames - run_start;
       count_run(tail_len);
+#endif
 
       info.is_stepped = (span_frames >= 8 && span_frames * 100 >= num_frames * 15);
       if (!info.is_stepped) {
@@ -356,6 +372,7 @@ inline void __fastcall HookGetBonePose(
       }
     }
 
+#ifdef FATE_EXTRA_TRACY
     if (info.is_stepped || same_pairs >= 3) {
       const std::string name = game_objects::ObjectName(anim_sequence);
       renodx::utils::log::i(
@@ -380,6 +397,7 @@ inline void __fastcall HookGetBonePose(
           " r7p=",
           r7p);
     }
+#endif
 
     is_stepped = info.is_stepped;
     if (is_stepped && static_cast<std::size_t>(frame) < info.spans.size()) {
@@ -466,7 +484,9 @@ inline void OnGameTick() {
   ++state.tick_counter;
 
   const bool smooth_on = options::smooth_cutscenes != 0.f;
+#ifdef FATE_EXTRA_TRACY
   const bool loop_on = options::loop_cutscene != 0.f;
+#endif
 
   int32_t object_count = 0;
   if (game_objects::state.count_address != nullptr) {
@@ -544,7 +564,9 @@ inline void OnGameTick() {
               }
               if (k >= 2
                   && times_data[k] == times_data[k - 1]
-                  && std::fabs(values_data[k].value - values_data[k - 2].value) < 1e-3f
+                  && (std::fabs(values_data[k].value - values_data[k - 2].value) < 1e-3f
+                      || (k >= 3
+                          && std::fabs(values_data[k].value - values_data[k - 3].value) < 1e-3f))
                   && std::fabs(values_data[k].value - values_data[k - 1].value) > 1e-4f) {
                 ++dup_sawtooth;
               }
@@ -640,9 +662,13 @@ inline void OnGameTick() {
             if (qualifies_sawtooth) {
               for (int32_t k = 2; k < times_num; ++k) {
                 if (times_data[k] == times_data[k - 1]
-                    && std::fabs(channel.original[static_cast<std::size_t>(k)].value
-                                 - channel.original[static_cast<std::size_t>(k - 2)].value)
-                           < 1e-3f
+                    && (std::fabs(channel.original[static_cast<std::size_t>(k)].value
+                                  - channel.original[static_cast<std::size_t>(k - 2)].value)
+                            < 1e-3f
+                        || (k >= 3
+                            && std::fabs(channel.original[static_cast<std::size_t>(k)].value
+                                         - channel.original[static_cast<std::size_t>(k - 3)].value)
+                                   < 1e-3f))
                     && std::fabs(channel.original[static_cast<std::size_t>(k)].value
                                  - channel.original[static_cast<std::size_t>(k - 1)].value)
                            > 1e-4f) {
@@ -683,6 +709,7 @@ inline void OnGameTick() {
   }
   state.last_smooth = smooth_on;
 
+#ifdef FATE_EXTRA_TRACY
   if (loop_on) {
     if (!state.last_loop || (state.tick_counter % 15u) == 0u) {
       for (int32_t i = 0; i < object_count; ++i) {
@@ -739,6 +766,7 @@ inline void OnGameTick() {
     RestoreLoopedPlayers();
   }
   state.last_loop = loop_on;
+#endif
 }
 
 inline void OnInitDevice(reshade::api::device* device) {
@@ -771,9 +799,11 @@ inline void OnInitDevice(reshade::api::device* device) {
     }
     state.get_bone_pose = reinterpret_cast<GetBonePoseFn>(const_cast<uint8_t*>(get_bone_pose));
     state.xform_section_class_name = game_objects::MakeName(L"MovieScene3DTransformSection");
+#ifdef FATE_EXTRA_TRACY
     state.ls_player_class_name = game_objects::MakeName(L"LevelSequencePlayer");
     state.flow_ls_player_class_name = game_objects::MakeName(L"FlowLevelSequencePlayer");
     state.battle_ls_player_class_name = game_objects::MakeName(L"RecBattleCommandSequencePlayer");
+#endif
   }
 
   if (state.get_bone_pose == nullptr) return;
@@ -798,7 +828,9 @@ inline void OnDestroyDevice(reshade::api::device* device) {
       ApplySectionBuffers(key, &section, false);
     }
   }
+#ifdef FATE_EXTRA_TRACY
   RestoreLoopedPlayers();
+#endif
   try {
     if (state.get_bone_pose != nullptr) {
       const std::array hooks = {
@@ -818,11 +850,11 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   state.sections.clear();
   state.tick_counter = 0u;
   state.last_smooth = false;
+#ifdef FATE_EXTRA_TRACY
   state.last_loop = false;
+#endif
   state.device = nullptr;
   state.installed = false;
 }
 
 }  // namespace fate_extra::smooth_cutscenes
-
-#endif  // FATE_EXTRA_TRACY

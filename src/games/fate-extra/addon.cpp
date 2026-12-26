@@ -78,6 +78,7 @@
 #include "./skip_hidden_reflections.hpp"
 #include "./skip_hidden_shadows.hpp"
 #include "./skip_intro_logos.hpp"
+#include "./smooth_cutscenes.hpp"
 #include "./split_object_setup.hpp"
 #include "./spread_loading.hpp"
 #include "./streamline.hpp"
@@ -103,7 +104,6 @@
 #include "./scene_stats.hpp"
 #include "./script_stats.hpp"
 #include "./slow_work_stats.hpp"
-#include "./smooth_cutscenes.hpp"
 #include "./update_stats.hpp"
 #endif
 
@@ -411,7 +411,6 @@ renodx::utils::settings::Settings settings = {
                  && options::raw_mouse != 0.f;
         },
     },
-#ifdef FATE_EXTRA_TRACY
     new renodx::utils::settings::Setting{
         .key = "SmoothCutscenes",
         .binding = &options::smooth_cutscenes,
@@ -424,6 +423,7 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Off", "On"},
         .is_visible = []() { return fate_extra::smooth_cutscenes::state.installed; },
     },
+#ifdef FATE_EXTRA_TRACY
     new renodx::utils::settings::Setting{
         .key = "LoopCutscene",
         .binding = &options::loop_cutscene,
@@ -1492,11 +1492,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::cleanup_stats::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::crowd_move_stats::OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::crowd_move_stats::OnDestroyDevice);
-      reshade::register_event<reshade::addon_event::init_device>(fate_extra::smooth_cutscenes::OnInitDevice);
-      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::smooth_cutscenes::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::frame_images::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_images::OnDestroySwapchain);
 #endif
+      reshade::register_event<reshade::addon_event::init_device>(fate_extra::smooth_cutscenes::OnInitDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(fate_extra::smooth_cutscenes::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::early_files::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::texture_loading::OnInitDevice);
       reshade::register_event<reshade::addon_event::init_device>(fate_extra::engine_settings::OnInitDevice);
@@ -1787,6 +1787,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::chromatic_aberration::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::last_text_only::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::letter_reuse::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::smooth_cutscenes::OnInitDevice);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::smooth_cutscenes::OnDestroyDevice);
 #ifdef FATE_EXTRA_TRACY
       reshade::unregister_event<reshade::addon_event::create_pipeline>(fate_extra::profiling::OnCreatePipeline);
       reshade::unregister_event<reshade::addon_event::create_resource>(fate_extra::profiling::OnCreateResource);
@@ -1836,8 +1838,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::cleanup_stats::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::crowd_move_stats::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::crowd_move_stats::OnDestroyDevice);
-      reshade::unregister_event<reshade::addon_event::init_device>(fate_extra::smooth_cutscenes::OnInitDevice);
-      reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::smooth_cutscenes::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(fate_extra::frame_images::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(fate_extra::frame_images::OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::init_resource>(fate_extra::profiling::OnInitResource);
